@@ -8,7 +8,7 @@ on:
         required: false
         type: string
       push_docker:
-        description: Push images to Docker Hub (mtrxai/mtrx-icell-llamacpp, mtrxai/mtrx-icell-ollama)
+        description: Push image to Docker Hub (mtrxai/mtrx-icell, alias mtrxai/mtrx-icell-llamacpp)
         type: boolean
         default: true
   push:
@@ -31,8 +31,8 @@ jobs:
         working-directory: mtrxAI-icell
     outputs:
       version: ${{ steps.meta.outputs.version }}
-      icell_llamacpp_image: ${{ steps.meta.outputs.icell_llamacpp_image }}
-      ollama_image: ${{ steps.meta.outputs.ollama_image }}
+      icell_image: ${{ steps.meta.outputs.icell_image }}
+      legacy_icell_image: ${{ steps.meta.outputs.legacy_icell_image }}
     steps:
       - name: Checkout icell
         uses: actions/checkout@v4
@@ -56,14 +56,14 @@ jobs:
           eval "$(python3 scripts/sync_release_version.py print-env | sed 's/^/export /')"
           {
             echo "version=${MTRXAI_VERSION}"
-            echo "icell_llamacpp_image=${MTRXAI_DOCKER_ICELL_LLAMACPP_IMAGE}"
-            echo "ollama_image=${MTRXAI_DOCKER_OLLAMA_IMAGE}"
+            echo "icell_image=${MTRXAI_DOCKER_ICELL_IMAGE}"
+            echo "legacy_icell_image=${MTRXAI_DOCKER_LEGACY_ICELL_IMAGE}"
           } >> "${GITHUB_OUTPUT}"
           echo "Release version: ${MTRXAI_VERSION}"
-          echo "Images: ${MTRXAI_DOCKER_ICELL_LLAMACPP_IMAGE} / ${MTRXAI_DOCKER_OLLAMA_IMAGE}"
+          echo "Image: ${MTRXAI_DOCKER_ICELL_IMAGE} (alias: ${MTRXAI_DOCKER_LEGACY_ICELL_IMAGE:-none})"
 
   docker:
-    name: Docker ${{ matrix.backend }} linux/${{ matrix.arch }}
+    name: Docker linux/${{ matrix.arch }}
     needs: resolve-version
     runs-on: ${{ matrix.runner }}
     defaults:
@@ -75,40 +75,42 @@ jobs:
         include:
           - runner: ubuntu-latest
             arch: amd64
-            backend: llamacpp
-            image_slug: mtrx-icell-llamacpp
-            remote_output: icell_llamacpp_image
           - runner: ubuntu-24.04-arm
             arch: arm64
-            backend: llamacpp
-            image_slug: mtrx-icell-llamacpp
-            remote_output: icell_llamacpp_image
-          - runner: ubuntu-latest
-            arch: amd64
-            backend: ollama
-            image_slug: mtrx-icell-ollama
-            remote_output: ollama_image
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            backend: ollama
-            image_slug: mtrx-icell-ollama
-            remote_output: ollama_image
     env:
       MTRXAI_VERSION: ${{ needs.resolve-version.outputs.version }}
-      MTRXAI_DOCKER_ICELL_LLAMACPP_IMAGE: ${{ needs.resolve-version.outputs.icell_llamacpp_image }}
-      MTRXAI_DOCKER_OLLAMA_IMAGE: ${{ needs.resolve-version.outputs.ollama_image }}
+      MTRXAI_DOCKER_ICELL_IMAGE: ${{ needs.resolve-version.outputs.icell_image }}
+      MTRXAI_DOCKER_LEGACY_ICELL_IMAGE: ${{ needs.resolve-version.outputs.legacy_icell_image }}
     steps:
       - name: Checkout icell
         uses: actions/checkout@v4
         with:
           path: mtrxAI-icell
 
+      - name: Resolve mtrxAI-common ref
+        id: common_ref
+        env:
+          TOKEN: ${{ secrets.MTRXAI_COMMON_READ_TOKEN || github.token }}
+          OWNER: ${{ github.repository_owner }}
+          CANDIDATES: ${{ format('{0} {1} {2} {3}', vars.MTRXAI_COMMON_REF, github.head_ref, github.base_ref, github.ref_name) }}
+        run: |
+          # Same-named branch in mtrxAI-common first (icell and common change together), then main.
+          for ref in ${CANDIDATES} main; do
+            if git ls-remote --exit-code --heads "https://x-access-token:${TOKEN}@github.com/${OWNER}/mtrxAI-common.git" "refs/heads/${ref}" >/dev/null 2>&1; then
+              echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
+              echo "Using mtrxAI-common@${ref}"
+              exit 0
+            fi
+          done
+          echo "::error::no usable mtrxAI-common ref" >&2
+          exit 1
+
       - name: Checkout common
         uses: actions/checkout@v4
         with:
           repository: ${{ format('{0}/mtrxAI-common', github.repository_owner) }}
           path: mtrxAI-common
-          ref: ${{ vars.MTRXAI_COMMON_REF || 'main' }}
+          ref: ${{ steps.common_ref.outputs.ref }}
           token: ${{ secrets.MTRXAI_COMMON_READ_TOKEN || github.token }}
 
       - name: Sync package version
@@ -122,17 +124,12 @@ jobs:
         run: |
           chmod +x scripts/build-icell-docker.sh
           mkdir -p release/docker
-          LOCAL_TAG="${{ matrix.image_slug }}:${MTRXAI_VERSION}-${{ matrix.arch }}"
-          scripts/build-icell-docker.sh "${LOCAL_TAG}" "${{ matrix.backend }}"
+          LOCAL_TAG="mtrx-icell:${MTRXAI_VERSION}-${{ matrix.arch }}"
+          scripts/build-icell-docker.sh "${LOCAL_TAG}"
           echo "LOCAL_ICELL_IMAGE=${LOCAL_TAG}" >> "$GITHUB_ENV"
-          if [[ "${{ matrix.remote_output }}" == "ollama_image" ]]; then
-            echo "REMOTE_IMAGE=${MTRXAI_DOCKER_OLLAMA_IMAGE}" >> "$GITHUB_ENV"
-          else
-            echo "REMOTE_IMAGE=${MTRXAI_DOCKER_ICELL_LLAMACPP_IMAGE}" >> "$GITHUB_ENV"
-          fi
 
       - name: Save Docker image tarball
-        run: docker save "${LOCAL_ICELL_IMAGE}" | gzip > "release/docker/${{ matrix.image_slug }}-image-${{ matrix.arch }}.tar.gz"
+        run: docker save "${LOCAL_ICELL_IMAGE}" | gzip > "release/docker/mtrx-icell-image-${{ matrix.arch }}.tar.gz"
         working-directory: mtrxAI-icell
 
       - name: Push arch image to Docker Hub
@@ -150,16 +147,16 @@ jobs:
           fi
           echo "${DOCKERHUB_TOKEN}" | docker login -u "${DOCKERHUB_USERNAME}" --password-stdin
           ARCH_TAG="${MTRXAI_VERSION}-${{ matrix.arch }}"
-          docker tag "${LOCAL_ICELL_IMAGE}" "${REMOTE_IMAGE}:${ARCH_TAG}"
-          docker push "${REMOTE_IMAGE}:${ARCH_TAG}"
-          echo "Pushed ${REMOTE_IMAGE}:${ARCH_TAG}"
+          docker tag "${LOCAL_ICELL_IMAGE}" "${MTRXAI_DOCKER_ICELL_IMAGE}:${ARCH_TAG}"
+          docker push "${MTRXAI_DOCKER_ICELL_IMAGE}:${ARCH_TAG}"
+          echo "Pushed ${MTRXAI_DOCKER_ICELL_IMAGE}:${ARCH_TAG}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: icell-docker-${{ matrix.backend }}-linux-${{ matrix.arch }}
+          name: icell-docker-linux-${{ matrix.arch }}
           if-no-files-found: error
           path: |
-            mtrxAI-icell/release/docker/${{ matrix.image_slug }}-image-${{ matrix.arch }}.tar.gz
+            mtrxAI-icell/release/docker/mtrx-icell-image-${{ matrix.arch }}.tar.gz
 
   docker-manifest:
     name: Docker multi-arch manifests
@@ -175,8 +172,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       MTRXAI_VERSION: ${{ needs.resolve-version.outputs.version }}
-      MTRXAI_DOCKER_ICELL_LLAMACPP_IMAGE: ${{ needs.resolve-version.outputs.icell_llamacpp_image }}
-      MTRXAI_DOCKER_OLLAMA_IMAGE: ${{ needs.resolve-version.outputs.ollama_image }}
+      MTRXAI_DOCKER_ICELL_IMAGE: ${{ needs.resolve-version.outputs.icell_image }}
+      MTRXAI_DOCKER_LEGACY_ICELL_IMAGE: ${{ needs.resolve-version.outputs.legacy_icell_image }}
     steps:
       - name: Create and push manifest lists
         env:
@@ -189,14 +186,16 @@ jobs:
             exit 1
           fi
           echo "${DOCKERHUB_TOKEN}" | docker login -u "${DOCKERHUB_USERNAME}" --password-stdin
-          for REMOTE in "${MTRXAI_DOCKER_ICELL_LLAMACPP_IMAGE}" "${MTRXAI_DOCKER_OLLAMA_IMAGE}"; do
-            docker buildx imagetools create \
-              -t "${REMOTE}:${MTRXAI_VERSION}" \
-              -t "${REMOTE}:latest" \
-              "${REMOTE}:${MTRXAI_VERSION}-amd64" \
-              "${REMOTE}:${MTRXAI_VERSION}-arm64"
-            echo "Published multi-arch ${REMOTE}:${MTRXAI_VERSION} and :latest"
-          done
+          SRC="${MTRXAI_DOCKER_ICELL_IMAGE}"
+          TAGS=(-t "${SRC}:${MTRXAI_VERSION}" -t "${SRC}:latest")
+          # Transitional alias so existing deployments of the llama.cpp image keep updating.
+          if [[ -n "${MTRXAI_DOCKER_LEGACY_ICELL_IMAGE}" ]]; then
+            TAGS+=(-t "${MTRXAI_DOCKER_LEGACY_ICELL_IMAGE}:${MTRXAI_VERSION}" -t "${MTRXAI_DOCKER_LEGACY_ICELL_IMAGE}:latest")
+          fi
+          docker buildx imagetools create "${TAGS[@]}" \
+            "${SRC}:${MTRXAI_VERSION}-amd64" \
+            "${SRC}:${MTRXAI_VERSION}-arm64"
+          echo "Published multi-arch ${SRC}:${MTRXAI_VERSION} and :latest"
 
   release-summary:
     name: Release summary
@@ -210,25 +209,25 @@ jobs:
       - name: Write summary
         env:
           VERSION: ${{ needs.resolve-version.outputs.version }}
-          ICELL_LLAMACPP_IMAGE: ${{ needs.resolve-version.outputs.icell_llamacpp_image }}
-          OLLAMA_IMAGE: ${{ needs.resolve-version.outputs.ollama_image }}
+          ICELL_IMAGE: ${{ needs.resolve-version.outputs.icell_image }}
+          LEGACY_IMAGE: ${{ needs.resolve-version.outputs.legacy_icell_image }}
         run: |
           {
             echo "## mtrxAI icell container release v${VERSION}"
             echo ""
-            echo "### Docker Hub (llamacpp)"
-            echo "- \`${ICELL_LLAMACPP_IMAGE}:${VERSION}\` (multi-arch amd64+arm64)"
-            echo "- \`${ICELL_LLAMACPP_IMAGE}:${VERSION}-amd64\` / \`${ICELL_LLAMACPP_IMAGE}:${VERSION}-arm64\`"
-            echo "- \`${ICELL_LLAMACPP_IMAGE}:latest\`"
+            echo "Single distribution (llama.cpp engine)."
             echo ""
-            echo "### Docker Hub (ollama)"
-            echo "- \`${OLLAMA_IMAGE}:${VERSION}\` (multi-arch amd64+arm64)"
-            echo "- \`${OLLAMA_IMAGE}:${VERSION}-amd64\` / \`${OLLAMA_IMAGE}:${VERSION}-arm64\`"
-            echo "- \`${OLLAMA_IMAGE}:latest\`"
+            echo "- \`${ICELL_IMAGE}:${VERSION}\` (multi-arch amd64+arm64)"
+            echo "- \`${ICELL_IMAGE}:${VERSION}-amd64\` / \`${ICELL_IMAGE}:${VERSION}-arm64\`"
+            echo "- \`${ICELL_IMAGE}:latest\`"
+            if [[ -n "${LEGACY_IMAGE}" ]]; then
+              echo "- alias: \`${LEGACY_IMAGE}:${VERSION}\` (deprecated name)"
+            fi
+            echo ""
+            echo "The Ollama image (mtrx-icell-ollama) is no longer published."
             echo ""
             echo "### Pull"
             echo "\`\`\`bash"
-            echo "docker pull ${ICELL_LLAMACPP_IMAGE}:${VERSION}"
-            echo "docker pull ${OLLAMA_IMAGE}:${VERSION}"
+            echo "docker pull ${ICELL_IMAGE}:${VERSION}"
             echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"

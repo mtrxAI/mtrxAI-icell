@@ -1,5 +1,4 @@
 mod lifecycle;
-mod ollama_lifecycle;
 
 #[cfg(test)]
 mod tests;
@@ -9,7 +8,7 @@ use crate::engine::EngineHandle;
 use anyhow::{bail, Context, Result};
 use dashmap::DashMap;
 use hf_hub::{split_id, HFClient};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::{header, Method, Request, Response, StatusCode};
 use mtrxai_auth::verify_bearer_token;
@@ -23,17 +22,24 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 const HF_USER_AGENT: &str = "huggingface_hub/0.26.0; rust-reqwest; mtrxai-icell";
+/// Admin JSON bodies are tiny; refuse anything larger.
+const ADMIN_BODY_LIMIT: usize = 16 * 1024;
+/// Pull jobs kept in memory (oldest finished jobs are evicted first).
+const MAX_JOB_RECORDS: usize = 256;
+/// Concurrent Hugging Face downloads.
+const MAX_CONCURRENT_PULLS: usize = 2;
 
 #[derive(Clone)]
 pub struct ModelsService {
     config: Config,
     jobs: Arc<DashMap<String, PullJobRecord>>,
     engine: Arc<Mutex<EngineHandle>>,
+    pulls: Arc<Semaphore>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,10 +51,13 @@ struct HfModelInfo {
 struct HfSibling {
     #[serde(rename = "rfilename")]
     rfilename: String,
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 struct ResolvedHfFile {
     rfilename: String,
+    size: Option<u64>,
 }
 
 impl ModelsService {
@@ -57,6 +66,7 @@ impl ModelsService {
             config,
             jobs: Arc::new(DashMap::new()),
             engine,
+            pulls: Arc::new(Semaphore::new(MAX_CONCURRENT_PULLS)),
         }
     }
 
@@ -102,15 +112,35 @@ impl ModelsService {
             );
         }
 
-        let body = req
-            .into_body()
-            .collect()
-            .await
-            .context("read pull request body")?
-            .to_bytes();
-        let pull: PullRequest = serde_json::from_slice(&body).context("parse pull request json")?;
-
-        validate_repo(&pull.repo)?;
+        let Some(body) = read_admin_body(req).await? else {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "error": "request body too large" }),
+            );
+        };
+        let Ok(pull) = serde_json::from_slice::<PullRequest>(&body) else {
+            return bad_request("invalid pull request json");
+        };
+        if validate_repo(&pull.repo).is_err() {
+            return bad_request("invalid hugging face repo");
+        }
+        if let Some(quant) = pull.quant.as_deref() {
+            if !valid_quant(quant) {
+                return bad_request("invalid quant");
+            }
+        }
+        if let Some(filename) = pull.filename.as_deref() {
+            if validate_filename(filename).is_err() {
+                return bad_request("invalid filename");
+            }
+        }
+        self.evict_old_jobs();
+        if self.jobs.len() >= MAX_JOB_RECORDS {
+            return json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({ "error": "too many pull jobs in flight" }),
+            );
+        }
 
         let job_id = Uuid::new_v4().to_string();
         let record = PullJobRecord {
@@ -174,13 +204,15 @@ impl ModelsService {
             model: String,
         }
 
-        let body = req
-            .into_body()
-            .collect()
-            .await
-            .context("read load request body")?
-            .to_bytes();
-        let parsed: LoadBody = serde_json::from_slice(&body).context("parse load request json")?;
+        let Some(body) = read_admin_body(req).await? else {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "error": "request body too large" }),
+            );
+        };
+        let Ok(parsed) = serde_json::from_slice::<LoadBody>(&body) else {
+            return bad_request("invalid load request json");
+        };
 
         let mut engine = self.engine.lock().await;
         lifecycle::load_model(&self.config, &mut engine, parsed.model.trim())
@@ -199,7 +231,7 @@ impl ModelsService {
         }
 
         let mut engine = self.engine.lock().await;
-        lifecycle::unload_model(&self.config, &mut engine)
+        lifecycle::unload_model(&mut engine)
             .await
             .context("unload model")?;
 
@@ -219,14 +251,15 @@ impl ModelsService {
             filename: String,
         }
 
-        let body = req
-            .into_body()
-            .collect()
-            .await
-            .context("read delete request body")?
-            .to_bytes();
-        let parsed: DeleteBody =
-            serde_json::from_slice(&body).context("parse delete request json")?;
+        let Some(body) = read_admin_body(req).await? else {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "error": "request body too large" }),
+            );
+        };
+        let Ok(parsed) = serde_json::from_slice::<DeleteBody>(&body) else {
+            return bad_request("invalid delete request json");
+        };
 
         let mut engine = self.engine.lock().await;
         lifecycle::delete_model(&self.config, &mut engine, parsed.filename.trim())
@@ -237,6 +270,9 @@ impl ModelsService {
     }
 
     async fn run_pull_job(&self, job_id: String, pull: PullRequest) {
+        let Ok(_permit) = self.pulls.clone().acquire_owned().await else {
+            return;
+        };
         self.update_job(&job_id, |job| {
             job.status = JobStatus::Running;
         });
@@ -252,7 +288,7 @@ impl ModelsService {
                     {
                         warn!(error = %err, model_id = %model_id, "auto-load after pull failed");
                     }
-                } else if self.config.is_llamacpp() {
+                } else {
                     if let Err(err) = lifecycle::llamacpp_router_load(&self.config, &model_id).await
                     {
                         warn!(error = %err, model_id = %model_id, "auto-load after pull failed");
@@ -283,6 +319,11 @@ impl ModelsService {
         if files.is_empty() {
             bail!("no .gguf files found for repo {}", pull.repo);
         }
+        // Refuse oversized pulls before writing anything (HF reports sizes with ?blobs=true).
+        let declared: u64 = files.iter().filter_map(|f| f.size).sum();
+        if declared > self.config.model_max_bytes {
+            bail!("model exceeds MODEL_MAX_BYTES limit ({declared} bytes declared)");
+        }
 
         let single = files.len() == 1;
         let mut written_paths = Vec::new();
@@ -305,13 +346,8 @@ impl ModelsService {
             .cloned()
             .context("missing downloaded path")?;
 
-        if self.config.is_ollama() {
-            self.update_job(job_id, |job| {
-                job.status = JobStatus::Importing;
-            });
-        }
-
-        let model_id = lifecycle::register_after_pull(&self.config, &primary).await?;
+        let _ = job_id;
+        let model_id = lifecycle::register_after_pull(&self.config, &primary);
         Ok((primary, model_id))
     }
 
@@ -354,6 +390,22 @@ impl ModelsService {
         Ok(dest)
     }
 
+    fn evict_old_jobs(&self) {
+        if self.jobs.len() < MAX_JOB_RECORDS {
+            return;
+        }
+        let mut finished: Vec<(String, u64)> = self
+            .jobs
+            .iter()
+            .filter_map(|j| j.finished_at.map(|t| (j.id.clone(), t)))
+            .collect();
+        finished.sort_by_key(|(_, t)| *t);
+        let excess = self.jobs.len() + 1 - MAX_JOB_RECORDS;
+        for (id, _) in finished.into_iter().take(excess) {
+            self.jobs.remove(&id);
+        }
+    }
+
     fn update_job(&self, job_id: &str, update: impl FnOnce(&mut PullJobRecord)) {
         if let Some(mut entry) = self.jobs.get_mut(job_id) {
             update(&mut entry);
@@ -382,7 +434,7 @@ async fn resolve_hf_gguf_files(
 ) -> Result<Vec<ResolvedHfFile>> {
     validate_repo(repo)?;
 
-    let url = format!("https://huggingface.co/api/models/{repo}");
+    let url = format!("https://huggingface.co/api/models/{repo}?blobs=true");
     let client = build_hf_http_client()?;
     let resp = hf_get(&client, &url, config.hf_token.as_deref())
         .await
@@ -396,6 +448,12 @@ async fn resolve_hf_gguf_files(
         .context("parse hugging face metadata")?;
 
     let siblings = info.siblings;
+    let size_of = |name: &str| {
+        siblings
+            .iter()
+            .find(|s| s.rfilename == name)
+            .and_then(|s| s.size)
+    };
     let ggufs: Vec<String> = siblings
         .iter()
         .map(|s| s.rfilename.clone())
@@ -422,20 +480,27 @@ async fn resolve_hf_gguf_files(
 
     let mut resolved = Vec::new();
     for name in selected.drain(..) {
-        resolved.push(ResolvedHfFile { rfilename: name });
+        let size = size_of(&name);
+        resolved.push(ResolvedHfFile {
+            rfilename: name,
+            size,
+        });
     }
     for name in mmproj {
         if !resolved.iter().any(|f| f.rfilename == name) {
-            resolved.push(ResolvedHfFile { rfilename: name });
+            let size = size_of(&name);
+            resolved.push(ResolvedHfFile {
+                rfilename: name,
+                size,
+            });
         }
     }
 
     Ok(resolved)
 }
 
-fn authorized(req: &Request<Incoming>, expected: &str) -> bool {
-    // Empty token keeps pull/load routes open (dev). Prefer CELL_ADMIN_TOKEN in prod;
-    // set MTRXAI_ICELL_REQUIRE_ADMIN=1 to refuse boot without a token (see main.rs).
+pub(crate) fn authorized(req: &Request<Incoming>, expected: &str) -> bool {
+    // An empty token is only possible with INFERENCE_DEV=1 (Config::validate refuses it otherwise).
     if expected.is_empty() {
         return true;
     }
@@ -454,6 +519,7 @@ fn build_hf_http_client() -> Result<reqwest::Client> {
         .context("build hf http client")
 }
 
+#[cfg(test)]
 pub(crate) fn hf_resolve_download_url(repo: &str, revision: &str, filename: &str) -> String {
     format!(
         "https://huggingface.co/{repo}/resolve/{revision}/{}?download=true",
@@ -461,6 +527,7 @@ pub(crate) fn hf_resolve_download_url(repo: &str, revision: &str, filename: &str
     )
 }
 
+#[cfg(test)]
 pub(crate) fn encode_hf_path(path: &str) -> String {
     path.split('/')
         .map(encode_hf_path_segment)
@@ -468,6 +535,7 @@ pub(crate) fn encode_hf_path(path: &str) -> String {
         .join("/")
 }
 
+#[cfg(test)]
 fn encode_hf_path_segment(segment: &str) -> String {
     segment
         .chars()
@@ -658,23 +726,68 @@ fn resolve_hf_redirect(current: &str, location: &str) -> Result<String> {
         .map(|url| url.to_string())
 }
 
-fn validate_repo(repo: &str) -> Result<()> {
-    if repo.is_empty()
-        || repo.contains("..")
-        || repo.starts_with('/')
-        || repo.contains('\\')
-        || repo.split('/').count() < 2
-    {
+/// Hugging Face repo ids are exactly `owner/name` with `[A-Za-z0-9._-]` segments.
+pub(crate) fn validate_repo(repo: &str) -> Result<()> {
+    let mut parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        bail!("invalid hugging face repo");
+    };
+    let segment_ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 96
+            && !s.starts_with('.')
+            && !s.contains("..")
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !segment_ok(owner) || !segment_ok(name) {
         bail!("invalid hugging face repo");
     }
     Ok(())
 }
 
+fn valid_quant(quant: &str) -> bool {
+    !quant.is_empty()
+        && quant.len() <= 32
+        && quant
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+async fn read_admin_body(req: Request<Incoming>) -> Result<Option<Bytes>> {
+    match Limited::new(req.into_body(), ADMIN_BODY_LIMIT)
+        .collect()
+        .await
+    {
+        Ok(collected) => Ok(Some(collected.to_bytes())),
+        Err(err)
+            if err
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some() =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(anyhow::anyhow!("read admin body: {err}")),
+    }
+}
+
+fn bad_request(message: &str) -> Result<Response<Full<Bytes>>> {
+    json_response(
+        StatusCode::BAD_REQUEST,
+        serde_json::json!({ "error": message }),
+    )
+}
+
 pub(crate) fn validate_filename(name: &str) -> Result<()> {
-    if name.is_empty() || !name.ends_with(".gguf") {
+    if name.is_empty() || !name.ends_with(".gguf") || name.len() > 255 {
         bail!("filename must end with .gguf");
     }
-    if name.contains("..") || name.contains('/') || name.contains('\\') {
+    if name.contains("..")
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(|c| c.is_control())
+    {
         bail!("invalid filename");
     }
     Ok(())

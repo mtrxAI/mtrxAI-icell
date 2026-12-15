@@ -1,12 +1,12 @@
-# Sealed inference cell — mtrxai-icell TLS proxy + inference engine (llama.cpp or Ollama).
+# Sealed inference cell — mtrxai-icell TLS proxy + llama.cpp (single distribution).
 #
 #   cd mtrxAI/mtrxAI-icell/docker
-#   cp .env.example .env
-#   docker compose up -d --build                    # llama.cpp (default)
-#   docker compose --profile ollama up -d --build   # Ollama backend
+#   cp .env.example .env          # set CELL_ADMIN_TOKEN (required)
+#   docker compose up -d --build
 #
-# Admin: GET https://localhost:8443/mtrxai/v1/info
-# HF pull: POST https://localhost:8443/mtrxai/v1/models/pull
+# Info / E2EE key: GET  https://localhost:8443/mtrxai/v1/info
+# HF pull:         POST https://localhost:8443/mtrxai/v1/models/pull   (Bearer CELL_ADMIN_TOKEN)
+# Sealed inference: POST https://localhost:8443/mtrxai/v1/sealed
 
 services:
   icell:
@@ -15,91 +15,46 @@ services:
       context: ../..
       dockerfile: mtrxAI-icell/docker/Dockerfile
       args:
-        INFERENCE_BACKEND: llamacpp
         LLAMA_IMAGE: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server}
     image: ${CELL_IMAGE:-mtrxai-icell:local}
     container_name: mtrxai-icell
     restart: unless-stopped
     read_only: true
+    init: false
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # Only needed for the one-time chown of /models before dropping to uid 65532.
     cap_add:
-      - NET_BIND_SERVICE
       - CHOWN
       - SETUID
       - SETGID
     ports:
-      - "${HTTPS_PUBLISH_PORT:-8443}:8443"
-    dns:
-      - 8.8.8.8
-      - 1.1.1.1
+      # Bind to loopback by default; publish wider only behind the peer's network.
+      - "${HTTPS_PUBLISH_ADDR:-127.0.0.1}:${HTTPS_PUBLISH_PORT:-8443}:8443"
     volumes:
       - ${MODELS_HOST_PATH:-./models}:/models
     environment:
-      INFERENCE_BACKEND: llamacpp
-      CELL_ADMIN_TOKEN: ${CELL_ADMIN_TOKEN:-}
+      CELL_ADMIN_TOKEN: ${CELL_ADMIN_TOKEN:?set CELL_ADMIN_TOKEN (openssl rand -hex 32)}
+      CELL_INFERENCE_TOKEN: ${CELL_INFERENCE_TOKEN:-}
+      ALLOW_PLAINTEXT_INFERENCE: ${ALLOW_PLAINTEXT_INFERENCE:-true}
+      E2EE_ROTATE_SECS: ${E2EE_ROTATE_SECS:-86400}
+      CELL_ATTESTATION: ${CELL_ATTESTATION:-none}
       HF_TOKEN: ${HF_TOKEN:-}
-      LLAMA_API_KEY: ${LLAMA_API_KEY:-}
       LLAMA_EXTRA_ARGS: ${LLAMA_EXTRA_ARGS:-}
       HTTPS_PORT: "8443"
       TLS_ROTATE_SECS: ${TLS_ROTATE_SECS:-3600}
       TLS_CERT_CN: ${TLS_CERT_CN:-llama-inference.local}
       MODELS_MAX: ${MODELS_MAX:-4}
       MODEL_MAX_BYTES: ${MODEL_MAX_BYTES:-85899345920}
+      MAX_BODY_BYTES: ${MAX_BODY_BYTES:-33554432}
       AUTO_LOAD_AFTER_PULL: ${AUTO_LOAD_AFTER_PULL:-true}
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-
-  ollama:
-    profiles: [ollama]
-    build:
-      context: ../..
-      dockerfile: mtrxAI-icell/docker/Dockerfile
-      args:
-        INFERENCE_BACKEND: ollama
-        OLLAMA_IMAGE: ${OLLAMA_IMAGE:-ollama/ollama:latest}
-    image: ${CELL_OLLAMA_IMAGE:-mtrxai-icell-ollama:local}
-    container_name: mtrxai-icell-ollama
-    restart: unless-stopped
-    read_only: true
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    cap_add:
-      - NET_BIND_SERVICE
-      - CHOWN
-      - SETUID
-      - SETGID
-    ports:
-      - "${HTTPS_PUBLISH_PORT:-8443}:8443"
-    dns:
-      - 8.8.8.8
-      - 1.1.1.1
-    volumes:
-      - ${MODELS_HOST_PATH:-./models}:/models
-    environment:
-      INFERENCE_BACKEND: ollama
-      CELL_ADMIN_TOKEN: ${CELL_ADMIN_TOKEN:-}
-      HF_TOKEN: ${HF_TOKEN:-}
-      OLLAMA_MODELS: /models/.ollama
-      DELETE_GGUF_AFTER_IMPORT: ${DELETE_GGUF_AFTER_IMPORT:-false}
-      HTTPS_PORT: "8443"
-      TLS_ROTATE_SECS: ${TLS_ROTATE_SECS:-3600}
-      TLS_CERT_CN: ${TLS_CERT_CN:-llama-inference.local}
-      MODEL_MAX_BYTES: ${MODEL_MAX_BYTES:-85899345920}
-      AUTO_LOAD_AFTER_PULL: ${AUTO_LOAD_AFTER_PULL:-true}
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    ulimits:
+      core: 0
+    pids_limit: 512
     deploy:
       resources:
         reservations:

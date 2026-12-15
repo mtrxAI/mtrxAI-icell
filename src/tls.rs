@@ -52,10 +52,12 @@ impl RotatingTls {
 
 fn build_server_config(cn: &str) -> Result<ServerConfig> {
     let certified = generate_cert_key(cn)?;
-    let mut server_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certified.certs, certified.key)
-        .context("build TLS server config")?;
+    // TLS 1.3 only: no legacy suites, encrypted certificate exchange.
+    let mut server_config =
+        ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_single_cert(certified.certs, certified.key)
+            .context("build TLS server config")?;
     server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(server_config)
 }

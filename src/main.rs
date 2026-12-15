@@ -1,29 +1,36 @@
+mod attest;
 mod config;
 mod engine;
 mod llamacpp_status;
 mod models;
 mod privilege;
 mod proxy;
+mod sealed;
 mod tls;
+
+#[cfg(test)]
+mod e2e_tests;
 
 use anyhow::{Context, Result};
 use config::Config;
 use engine::{spawn_child_reaper, EngineHandle};
-use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Empty, Full};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper::{Request, Response};
-use hyper_util::rt::TokioIo;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use proxy::ProxyService;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tls::RotatingTls;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, info, warn};
 
-type BoxResponse = Response<BoxBody<Bytes, hyper::Error>>;
+type BoxResponse = Response<proxy::Body>;
+
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -38,32 +45,31 @@ async fn main() -> Result<()> {
 
     let config = Config::from_env()?;
     privilege::prepare_models_volume(&config.models_dir)?;
+    privilege::harden_self()?;
     info!(
         https_port = config.https_port,
         tls_rotate_secs = config.tls_rotate_secs,
         models_dir = %config.models_dir,
-        inference_backend = config.inference_backend.as_str(),
-        pull_auth = !config.cell_admin_token.is_empty(),
+        engine = config::ENGINE,
+        inference_auth = !config.inference_token.is_empty(),
+        plaintext_inference = config.allow_plaintext_inference,
+        e2ee_rotate_secs = config.e2ee_rotate_secs,
+        attestation = ?config.attestation,
         hf_token_configured = config.hf_token.is_some(),
-        hf_download_backend = "hf-hub-v1",
         "starting mtrxai-icell"
     );
 
-    // Auth: CELL_ADMIN_TOKEN uses constant-time bearer verify (mtrxai-auth).
-    // Empty token leaves /mtrxai/v1/models/* open (legacy/dev). Fail closed with
-    // MTRXAI_ICELL_REQUIRE_ADMIN=1. INFERENCE_DEV=1 softens the warning only.
+    if config.dev {
+        warn!("INFERENCE_DEV=1: development mode, do not use in production");
+    }
     if config.cell_admin_token.is_empty() {
-        if env_truthy("MTRXAI_ICELL_REQUIRE_ADMIN") {
-            anyhow::bail!("CELL_ADMIN_TOKEN is required when MTRXAI_ICELL_REQUIRE_ADMIN=1");
-        }
-        if env_truthy("INFERENCE_DEV") {
-            warn!("CELL_ADMIN_TOKEN is empty (INFERENCE_DEV): admin model routes are open");
-        } else {
-            warn!(
-                "CELL_ADMIN_TOKEN is empty: /mtrxai/v1/models/* routes are unauthenticated \
-                 (set a token, or MTRXAI_ICELL_REQUIRE_ADMIN=1 to refuse boot)"
-            );
-        }
+        warn!("CELL_ADMIN_TOKEN is empty (INFERENCE_DEV): admin model routes are open");
+    }
+    if config.inference_token.is_empty() {
+        warn!(
+            "CELL_INFERENCE_TOKEN is empty: inference routes accept any caller that can reach \
+             the cell; keep it on an internal network or set a token"
+        );
     }
     if config.hf_token.is_none() {
         warn!("HF_TOKEN is not set: gated Hugging Face models will fail with 403");
@@ -71,7 +77,7 @@ async fn main() -> Result<()> {
 
     spawn_child_reaper();
 
-    let mut engine = EngineHandle::from_config(config.clone());
+    let mut engine = EngineHandle::new(config.clone());
     engine.start().await?;
 
     let engine = Arc::new(Mutex::new(engine));
@@ -81,7 +87,13 @@ async fn main() -> Result<()> {
         config.tls_rotate_secs,
     )?);
 
-    let proxy = Arc::new(ProxyService::new(config.clone(), Arc::clone(&engine)));
+    let sealed = sealed::SealedKeys::new(&config).await?;
+    let proxy = Arc::new(ProxyService::new(
+        config.clone(),
+        Arc::clone(&engine),
+        sealed,
+    )?);
+    let connections = Arc::new(Semaphore::new(config.max_connections));
     let addr: SocketAddr = format!("{}:{}", config.https_bind, config.https_port)
         .parse()
         .context("parse HTTPS listen address")?;
@@ -97,10 +109,23 @@ async fn main() -> Result<()> {
     loop {
         tokio::select! {
             accept = listener.accept() => {
-                let (stream, peer) = accept.context("accept TLS connection")?;
+                let (stream, peer) = match accept {
+                    Ok(conn) => conn,
+                    Err(err) => {
+                        // EMFILE and friends are transient; never take the cell down for them.
+                        warn!(error = %err, "accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+                    warn!(%peer, "connection limit reached; dropping connection");
+                    continue;
+                };
                 let acceptor = TlsAcceptor::from(tls.server_config());
                 let proxy = Arc::clone(&proxy);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(err) = serve_connection(acceptor, stream, proxy).await {
                         tracing::warn!(%peer, error = %err, "connection closed");
                     }
@@ -122,7 +147,10 @@ async fn serve_connection(
     stream: tokio::net::TcpStream,
     proxy: Arc<ProxyService>,
 ) -> Result<()> {
-    let tls_stream = acceptor.accept(stream).await.context("TLS handshake")?;
+    let tls_stream = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+        .await
+        .context("TLS handshake timed out")?
+        .context("TLS handshake")?;
     let io = TokioIo::new(tls_stream);
 
     let service = service_fn(move |req: Request<Incoming>| {
@@ -130,12 +158,14 @@ async fn serve_connection(
         async move { handle_request(proxy, req).await }
     });
 
-    if let Err(err) =
-        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .http1_only()
-            .serve_connection(io, service)
-            .await
-    {
+    let mut builder =
+        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .max_buf_size(64 * 1024);
+    if let Err(err) = builder.http1_only().serve_connection(io, service).await {
         anyhow::bail!("serve HTTP connection: {err}");
     }
 
@@ -147,46 +177,16 @@ async fn handle_request(
     req: Request<Incoming>,
 ) -> Result<BoxResponse, hyper::Error> {
     match proxy.handle(req).await {
-        Ok(resp) => Ok(box_response(resp)),
+        Ok(resp) => Ok(resp),
         Err(err) => {
+            // Never echo internal errors (paths, engine output) to the caller.
             error!(error = %err, "request failed");
-            Ok(internal_error())
+            Ok(proxy::json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error",
+            ))
         }
     }
-}
-
-fn box_response(resp: Response<proxy::Body>) -> BoxResponse {
-    let (parts, body) = resp.into_parts();
-    let mapped = match body {
-        proxy::Body::Full(full) => full.map_err(|never| match never {}).boxed(),
-        proxy::Body::Incoming(incoming) => incoming.boxed(),
-        proxy::Body::Empty => Empty::<Bytes>::new()
-            .map_err(|never| match never {})
-            .boxed(),
-    };
-    Response::from_parts(parts, mapped)
-}
-
-fn internal_error() -> BoxResponse {
-    Response::builder()
-        .status(hyper::StatusCode::INTERNAL_SERVER_ERROR)
-        .body(
-            Full::from("internal server error")
-                .map_err(|never| match never {})
-                .boxed(),
-        )
-        .expect("valid error response")
-}
-
-fn env_truthy(name: &str) -> bool {
-    std::env::var(name)
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
 }
 
 async fn shutdown_signal() {
