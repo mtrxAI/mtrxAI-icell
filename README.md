@@ -20,7 +20,8 @@ Since 0.5.0 there is one image, `mtrxai/mtrx-icell`, with llama.cpp as the only 
 | Route | Auth | Notes |
 |-------|------|-------|
 | `GET /mtrxai/v1/info` | none | engine, version, sealed-E2EE public key (`e2ee`), optional TEE evidence (`attestation`) |
-| `POST /mtrxai/v1/sealed` | `CELL_INFERENCE_TOKEN` if set | sealed request (`mtrxai-sealed-v1`), sealed streaming response |
+| `POST /mtrxai/v1/sealed` | `CELL_INFERENCE_TOKEN` if set | sealed request (`mtrxai-sealed-v1`), sealed streaming response; optional `X-Mtrxai-Request-Id` |
+| `GET /mtrxai/v1/sealed/usage/{id}` | `CELL_INFERENCE_TOKEN` if set | token counts of a sealed request (read once), for the peer's accounting |
 | `/mtrxai/v1/models/{pull,load,unload,delete}` | `CELL_ADMIN_TOKEN` (required) | model management |
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/messages`, `/v1/responses`, `/tokenize`, … | `CELL_INFERENCE_TOKEN` if set | plaintext OpenAI-compatible routes; disable with `ALLOW_PLAINTEXT_INFERENCE=false` |
 | `GET /health`, `/v1/models`, `/models`, `/props` | `/health` none, others as above | read-only |
@@ -35,7 +36,9 @@ Everything else on llama-server (`/slots`, `POST /props`, `/metrics`, `/lora-ada
 | `CELL_INFERENCE_TOKEN` / `_FILE` | empty | bearer token for inference routes, ≥ 24 chars, different from the admin token |
 | `ALLOW_PLAINTEXT_INFERENCE` | `true` | `false` = only sealed requests are served |
 | `E2EE_ROTATE_SECS` | `86400` | sealed key rotation (previous key accepted one more period); `0` = per process |
-| `CELL_ATTESTATION` | `none` | `tsm`: TDX / SEV-SNP quote over the E2EE key via configfs-tsm |
+| `CELL_ATTESTATION` | `none` | `tsm`: TDX / SEV-SNP quote over the E2EE key (configfs-tsm); `tpm`: TPM 2.0 quote over measured-boot PCRs |
+| `CELL_TPM_DEVICE` / `CELL_TPM_PCRS` | `/dev/tpmrm0` / `0-7` | TPM device and SHA-256 PCRs for `CELL_ATTESTATION=tpm` |
+| `CELL_GUARD` | `enforce` | intrusion guard: `enforce` wipes the key and stops on a debugger, `docker exec`/`nsenter` or `LD_PRELOAD`; `log`; `off` |
 | `LLAMA_EXTRA_ARGS` | empty | **performance flags only** (GPU layers, ctx, threads, batch, flash-attn, KV types, …) |
 | `MAX_BODY_BYTES` | 32 MiB | request body cap |
 | `MAX_CONNECTIONS` | 256 | concurrent TLS connections |
@@ -62,4 +65,4 @@ See `docker/` for compose (`CELL_ADMIN_TOKEN` is required) and `docker/smoke-tes
 
 ## Release (GitHub Actions)
 
-Tag `vX.Y.Z` or run **Release Container** (`workflow_dispatch`) to build the multi-arch image and push `mtrxai/mtrx-icell` (plus the `mtrxai/mtrx-icell-llamacpp` alias). Requires repo secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. Version comes from the tag, the workflow input, or [`release.toml`](release.toml). CI checks out `mtrxAI-common` at `MTRXAI_COMMON_REF` if set, else the same-named branch, else the PR base branch, else `main`.
+Tag `vX.Y.Z` or run **Release Container** (`workflow_dispatch`) to build the multi-arch CPU image `mtrxai/mtrx-icell:<version>` (plus the `mtrxai/mtrx-icell-llamacpp` alias) and the NVIDIA GPU image `mtrxai/mtrx-icell:<version>-cuda` (amd64). Requires repo secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. Version comes from the tag, the workflow input, or [`release.toml`](release.toml). CI checks out `mtrxAI-common` at `MTRXAI_COMMON_REF` if set, else the same-named branch, else the PR base branch, else `main`.

@@ -19,6 +19,7 @@ WORKDIR /usr/src/mtrxai
 COPY mtrxAI-common/mtrxai-icell-api ./mtrxAI-common/mtrxai-icell-api
 COPY mtrxAI-common/mtrxai-auth ./mtrxAI-common/mtrxai-auth
 COPY mtrxAI-common/mtrxai-sealed ./mtrxAI-common/mtrxai-sealed
+COPY mtrxAI-common/mtrxai-tpm ./mtrxAI-common/mtrxai-tpm
 COPY mtrxAI-icell/Cargo.toml mtrxAI-icell/Cargo.lock* ./mtrxAI-icell/
 COPY mtrxAI-icell/src ./mtrxAI-icell/src
 

@@ -63,7 +63,7 @@ jobs:
           echo "Image: ${MTRXAI_DOCKER_ICELL_IMAGE} (alias: ${MTRXAI_DOCKER_LEGACY_ICELL_IMAGE:-none})"
 
   docker:
-    name: Docker linux/${{ matrix.arch }}
+    name: Docker ${{ matrix.variant }} linux/${{ matrix.arch }}
     needs: resolve-version
     runs-on: ${{ matrix.runner }}
     defaults:
@@ -75,8 +75,17 @@ jobs:
         include:
           - runner: ubuntu-latest
             arch: amd64
+            variant: cpu
+            llama_image: ghcr.io/ggml-org/llama.cpp:server
           - runner: ubuntu-24.04-arm
             arch: arm64
+            variant: cpu
+            llama_image: ghcr.io/ggml-org/llama.cpp:server
+          # NVIDIA GPU build (same engine, CUDA base). Published as :<version>-cuda and :cuda.
+          - runner: ubuntu-latest
+            arch: amd64
+            variant: cuda
+            llama_image: ghcr.io/ggml-org/llama.cpp:server-cuda
     env:
       MTRXAI_VERSION: ${{ needs.resolve-version.outputs.version }}
       MTRXAI_DOCKER_ICELL_IMAGE: ${{ needs.resolve-version.outputs.icell_image }}
@@ -124,12 +133,12 @@ jobs:
         run: |
           chmod +x scripts/build-icell-docker.sh
           mkdir -p release/docker
-          LOCAL_TAG="mtrx-icell:${MTRXAI_VERSION}-${{ matrix.arch }}"
-          scripts/build-icell-docker.sh "${LOCAL_TAG}"
+          LOCAL_TAG="mtrx-icell:${MTRXAI_VERSION}-${{ matrix.variant }}-${{ matrix.arch }}"
+          LLAMA_IMAGE="${{ matrix.llama_image }}" scripts/build-icell-docker.sh "${LOCAL_TAG}"
           echo "LOCAL_ICELL_IMAGE=${LOCAL_TAG}" >> "$GITHUB_ENV"
 
       - name: Save Docker image tarball
-        run: docker save "${LOCAL_ICELL_IMAGE}" | gzip > "release/docker/mtrx-icell-image-${{ matrix.arch }}.tar.gz"
+        run: docker save "${LOCAL_ICELL_IMAGE}" | gzip > "release/docker/mtrx-icell-image-${{ matrix.variant }}-${{ matrix.arch }}.tar.gz"
         working-directory: mtrxAI-icell
 
       - name: Push arch image to Docker Hub
@@ -146,17 +155,23 @@ jobs:
             exit 1
           fi
           echo "${DOCKERHUB_TOKEN}" | docker login -u "${DOCKERHUB_USERNAME}" --password-stdin
-          ARCH_TAG="${MTRXAI_VERSION}-${{ matrix.arch }}"
-          docker tag "${LOCAL_ICELL_IMAGE}" "${MTRXAI_DOCKER_ICELL_IMAGE}:${ARCH_TAG}"
-          docker push "${MTRXAI_DOCKER_ICELL_IMAGE}:${ARCH_TAG}"
-          echo "Pushed ${MTRXAI_DOCKER_ICELL_IMAGE}:${ARCH_TAG}"
+          if [[ "${{ matrix.variant }}" == "cuda" ]]; then
+            TAGS=("${MTRXAI_VERSION}-cuda" "cuda")
+          else
+            TAGS=("${MTRXAI_VERSION}-${{ matrix.arch }}")
+          fi
+          for TAG in "${TAGS[@]}"; do
+            docker tag "${LOCAL_ICELL_IMAGE}" "${MTRXAI_DOCKER_ICELL_IMAGE}:${TAG}"
+            docker push "${MTRXAI_DOCKER_ICELL_IMAGE}:${TAG}"
+            echo "Pushed ${MTRXAI_DOCKER_ICELL_IMAGE}:${TAG}"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: icell-docker-linux-${{ matrix.arch }}
+          name: icell-docker-${{ matrix.variant }}-linux-${{ matrix.arch }}
           if-no-files-found: error
           path: |
-            mtrxAI-icell/release/docker/mtrx-icell-image-${{ matrix.arch }}.tar.gz
+            mtrxAI-icell/release/docker/mtrx-icell-image-${{ matrix.variant }}-${{ matrix.arch }}.tar.gz
 
   docker-manifest:
     name: Docker multi-arch manifests
@@ -220,6 +235,7 @@ jobs:
             echo "- \`${ICELL_IMAGE}:${VERSION}\` (multi-arch amd64+arm64)"
             echo "- \`${ICELL_IMAGE}:${VERSION}-amd64\` / \`${ICELL_IMAGE}:${VERSION}-arm64\`"
             echo "- \`${ICELL_IMAGE}:latest\`"
+            echo "- \`${ICELL_IMAGE}:${VERSION}-cuda\` / \`${ICELL_IMAGE}:cuda\` (NVIDIA GPU, amd64)"
             if [[ -n "${LEGACY_IMAGE}" ]]; then
               echo "- alias: \`${LEGACY_IMAGE}:${VERSION}\` (deprecated name)"
             fi

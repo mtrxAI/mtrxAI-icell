@@ -77,7 +77,7 @@ async fn mock_engine(seen: Arc<Mutex<Vec<Seen>>>) -> SocketAddr {
             Response::builder()
                 .header("content-type", "text/event-stream")
                 .body(crate::proxy::full_body(Full::new(Bytes::from_static(
-                    b"data: {\"choices\":[{\"delta\":{\"content\":\"ciao\"}}]}\n\ndata: [DONE]\n\n",
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"ciao\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9}}\n\ndata: [DONE]\n\n",
                 ))))
                 .unwrap()
         }
@@ -134,6 +134,7 @@ async fn sealed_round_trip_engine_sees_plaintext_wire_does_not() {
         .post(format!("{base}{SEALED_PATH}"))
         .header("content-type", mtrxai_sealed::REQUEST_CONTENT_TYPE)
         .header("authorization", "Bearer consumer-secret-must-not-leak")
+        .header("x-mtrxai-request-id", "req-1")
         .body(wire_request.clone())
         .send()
         .await
@@ -167,6 +168,26 @@ async fn sealed_round_trip_engine_sees_plaintext_wire_does_not() {
     assert_eq!(call.path, "/v1/chat/completions");
     assert_eq!(call.body, prompt);
     assert_eq!(call.authorization.as_deref(), Some("Bearer engine-key"));
+
+    // The relay can read token counts (for accounting), once, and nothing else.
+    let usage: serde_json::Value = client()
+        .get(format!("{base}/mtrxai/v1/sealed/usage/req-1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        usage,
+        serde_json::json!({"prompt_tokens":7,"completion_tokens":2,"total_tokens":9})
+    );
+    let again = client()
+        .get(format!("{base}/mtrxai/v1/sealed/usage/req-1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 404);
 
     // Replaying the captured envelope is refused.
     let replay = client()

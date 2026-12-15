@@ -104,8 +104,13 @@ pub struct Config {
     pub allow_plaintext_inference: bool,
     /// Rotation interval of the sealed-E2EE key (0 = never, key lives for the process).
     pub e2ee_rotate_secs: u64,
-    /// `none` | `tsm` (configfs-tsm TDX / SEV-SNP quote binding the E2EE key).
+    /// `none` | `tsm` (configfs-tsm TDX / SEV-SNP quote) | `tpm` (TPM 2.0 PCR quote),
+    /// each binding the E2EE key.
     pub attestation: AttestationMode,
+    /// TPM device for `CELL_ATTESTATION=tpm`.
+    pub tpm_device: String,
+    /// SHA-256 PCRs quoted for `CELL_ATTESTATION=tpm`.
+    pub tpm_pcrs: Vec<u8>,
     /// Development mode: allows missing admin token and non-loopback engine.
     pub dev: bool,
 }
@@ -113,7 +118,10 @@ pub struct Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttestationMode {
     None,
+    /// Confidential VM quote via configfs-tsm (TDX / SEV-SNP).
     Tsm,
+    /// TPM 2.0 quote over measured-boot PCRs (host-state evidence, not memory isolation).
+    Tpm,
 }
 
 impl Config {
@@ -171,8 +179,14 @@ impl Config {
             {
                 "" | "none" | "off" => AttestationMode::None,
                 "tsm" | "tdx" | "sev" | "sev-snp" => AttestationMode::Tsm,
-                other => bail!("unsupported CELL_ATTESTATION: {other} (use none or tsm)"),
+                "tpm" | "tpm2" => AttestationMode::Tpm,
+                other => bail!("unsupported CELL_ATTESTATION: {other} (use none, tsm or tpm)"),
             },
+            tpm_device: std::env::var("CELL_TPM_DEVICE").unwrap_or_else(|_| "/dev/tpmrm0".into()),
+            tpm_pcrs: mtrxai_tpm::parse_pcr_list(
+                &std::env::var("CELL_TPM_PCRS").unwrap_or_else(|_| "0,1,2,3,4,5,6,7".into()),
+            )
+            .map_err(|e| anyhow::anyhow!("CELL_TPM_PCRS: {e}"))?,
             dev,
         };
         config.validate()?;
@@ -343,6 +357,8 @@ pub(crate) fn test_config() -> Config {
         allow_plaintext_inference: true,
         e2ee_rotate_secs: 0,
         attestation: AttestationMode::None,
+        tpm_device: "/dev/tpmrm0".into(),
+        tpm_pcrs: vec![0, 7],
         dev: false,
     }
 }

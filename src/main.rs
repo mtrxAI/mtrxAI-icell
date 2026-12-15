@@ -1,12 +1,14 @@
 mod attest;
 mod config;
 mod engine;
+mod guard;
 mod llamacpp_status;
 mod models;
 mod privilege;
 mod proxy;
 mod sealed;
 mod tls;
+mod usage;
 
 #[cfg(test)]
 mod e2e_tests;
@@ -46,6 +48,8 @@ async fn main() -> Result<()> {
     let config = Config::from_env()?;
     privilege::prepare_models_volume(&config.models_dir)?;
     privilege::harden_self()?;
+    let guard_mode = guard::GuardMode::from_env()?;
+    guard::preflight(guard_mode)?;
     info!(
         https_port = config.https_port,
         tls_rotate_secs = config.tls_rotate_secs,
@@ -88,6 +92,7 @@ async fn main() -> Result<()> {
     )?);
 
     let sealed = sealed::SealedKeys::new(&config).await?;
+    guard::spawn(guard_mode, std::sync::Arc::clone(&sealed));
     let proxy = Arc::new(ProxyService::new(
         config.clone(),
         Arc::clone(&engine),

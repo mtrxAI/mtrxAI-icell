@@ -66,6 +66,7 @@ impl SealedKeys {
         previous: Option<Arc<CellKeyPair>>,
     ) -> anyhow::Result<KeyState> {
         let current = Arc::new(CellKeyPair::generate());
+        crate::guard::lock_secret_memory(current.as_ref());
         let attestation = match config.attestation {
             AttestationMode::None => None,
             AttestationMode::Tsm => {
@@ -74,6 +75,16 @@ impl SealedKeys {
                 let evidence = tokio::task::spawn_blocking(move || attest::tsm_quote(&pk))
                     .await
                     .map_err(|e| anyhow::anyhow!("attestation task: {e}"))??;
+                Some(evidence)
+            }
+            AttestationMode::Tpm => {
+                let pk = *current.public_key();
+                let device = config.tpm_device.clone();
+                let pcrs = config.tpm_pcrs.clone();
+                let evidence =
+                    tokio::task::spawn_blocking(move || attest::tpm_quote(&device, &pcrs, &pk))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("attestation task: {e}"))??;
                 Some(evidence)
             }
         };
@@ -85,6 +96,18 @@ impl SealedKeys {
             expires_at,
             attestation,
         })
+    }
+
+    /// Drop every key this process holds (zeroised on drop once no request uses them).
+    /// Requests sealed to the old keys can no longer be opened.
+    pub fn wipe(&self) {
+        let blank = KeyState {
+            current: Arc::new(CellKeyPair::generate()),
+            previous: None,
+            expires_at: Some(0),
+            attestation: None,
+        };
+        self.state.store(Arc::new(blank));
     }
 
     /// Public description for `/mtrxai/v1/info`.

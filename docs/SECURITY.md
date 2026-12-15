@@ -38,9 +38,24 @@ The peer still sees request/response sizes and timing; consumers can add `pad` t
 - **Model pulls:** strict `owner/name` repo ids, quant/filename validation, size checked before download, at most 2 concurrent pulls, bounded job table.
 - **Image:** no shells, setuid bits removed, read-only root, `cap_drop: ALL` (+ CHOWN/SETUID/SETGID for the one-time chown), `no-new-privileges`, core dumps off, loopback-only publish by default.
 
+## Intrusion guard (`CELL_GUARD=enforce`)
+
+Every 500 ms the cell checks its own process tree (icell, llama-server, router children):
+
+- any process with a tracer (`TracerPid` ≠ 0: gdb, strace, ptrace-based dumpers);
+- when icell is PID 1 of its container, any process that does not descend from it (`docker exec`, `nsenter`, `kubectl exec`).
+
+On detection it wipes the sealed keys and exits; the engine dies with it. At boot it refuses to start under a debugger or with `LD_PRELOAD`/`LD_AUDIT`. The sealed key is `mlock`ed and excluded from core dumps. Root can still read memory without ptrace (`/proc/<pid>/mem` as root, `/dev/mem`, kernel modules, hypervisor), and can disable the guard by replacing the image; that is what the evidence below is for.
+
+## Host-state evidence (`CELL_ATTESTATION=tpm`)
+
+The cell asks the host TPM for a quote over measured-boot PCRs (default 0–7) with `extraData = SHA-256(report_data(E2EE key))`, using a deterministic attestation key under the endorsement hierarchy. Consumers verify it (`mtrxAI-common/mtrxai-tpm`) and **pin** the TPM key fingerprint and PCR digest on first contact; if either changes later (different machine, firmware, bootloader, Secure Boot state) they refuse to send prompts. A lobby-backed verifier (EK credential activation and published PCR values) will remove the trust-on-first-use gap.
+
+A TPM quote proves *which machine, in which boot state*; it does not prove that icell generated the key, because any root process can ask the TPM for a quote. Only a confidential VM (`tsm`) isolates memory from the host.
+
 ## Known residual risks
 
-- No TEE → the host operator can read memory. Use a confidential VM and verify the quote.
+- No TEE → the host operator can read memory (the guard catches ptrace and `docker exec`, not every root technique). Use a confidential VM and verify the quote.
 - Consumers must still verify `attestation` evidence; until they do, a hostile host can swap the advertised key.
 - The cell has internet egress for Hugging Face pulls; a compromised engine could exfiltrate. Run pulls in a separate window or behind an egress proxy that only allows `huggingface.co` / `*.hf.co`.
 - Multimodal requests may make llama-server fetch remote image URLs (SSRF towards whatever the cell can reach).

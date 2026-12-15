@@ -52,6 +52,9 @@ jobs:
         with:
           workspaces: mtrxAI-icell
 
+      - name: Install software TPM (icell TPM evidence test)
+        run: sudo apt-get update -q && sudo apt-get install -y -q swtpm
+
       - name: fmt
         run: cargo fmt --check
 

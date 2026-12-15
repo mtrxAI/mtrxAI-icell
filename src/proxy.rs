@@ -3,6 +3,9 @@ use crate::engine::{EngineHandle, LlamaMode};
 use crate::llamacpp_status::{build_v1_models_payload, fetch_router_model_states};
 use crate::models::{authorized, ModelsService};
 use crate::sealed::SealedKeys;
+use crate::usage::{
+    valid_request_id, UsageScanner, UsageStore, REQUEST_ID_HEADER, USAGE_PATH_PREFIX,
+};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use http_body_util::combinators::BoxBody;
@@ -93,6 +96,7 @@ pub struct ProxyService {
     models: ModelsService,
     sealed: Arc<SealedKeys>,
     engine_auth: HeaderValue,
+    usage: Arc<UsageStore>,
 }
 
 impl ProxyService {
@@ -117,6 +121,7 @@ impl ProxyService {
             models,
             sealed,
             engine_auth,
+            usage: Arc::new(UsageStore::default()),
         })
     }
 
@@ -149,6 +154,19 @@ impl ProxyService {
                 return Ok(unauthorized());
             }
             return self.handle_sealed(req).await;
+        }
+
+        if let Some(id) = path.strip_prefix(USAGE_PATH_PREFIX) {
+            if method != Method::GET {
+                return Ok(json_error(StatusCode::METHOD_NOT_ALLOWED, "use GET"));
+            }
+            if !self.inference_authorized(&req) {
+                return Ok(unauthorized());
+            }
+            return Ok(match self.usage.take(id) {
+                Some(usage) => json_ok(serde_json::to_vec(&usage)?),
+                None => json_error(StatusCode::NOT_FOUND, "no usage recorded"),
+            });
         }
 
         if path.starts_with(ADMIN_API_PREFIX) {
@@ -272,6 +290,12 @@ impl ProxyService {
                 "request body too large",
             ));
         }
+        let usage_id = req
+            .headers()
+            .get(REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|id| valid_request_id(id))
+            .map(str::to_string);
         let body = match Limited::new(req.into_body(), self.config.max_body_bytes)
             .collect()
             .await
@@ -329,7 +353,8 @@ impl ProxyService {
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string),
                 };
-                tokio::spawn(pump_sealed(sealer, head, body, tx));
+                let usage = usage_id.map(|id| (id, Arc::clone(&self.usage)));
+                tokio::spawn(pump_sealed(sealer, head, body, tx, usage));
             }
             Err(err) => {
                 let (status, message) = match err.downcast_ref::<InnerRejected>() {
@@ -421,7 +446,9 @@ async fn pump_sealed(
     head: ResponseHead,
     body: Incoming,
     tx: tokio::sync::mpsc::Sender<Result<Frame<Bytes>, BoxError>>,
+    usage: Option<(String, Arc<UsageStore>)>,
 ) {
+    let mut scanner = usage.as_ref().map(|_| UsageScanner::default());
     let send = |bytes: Vec<u8>| {
         let tx = tx.clone();
         async move { tx.send(Ok(Frame::data(Bytes::from(bytes)))).await.is_ok() }
@@ -440,23 +467,33 @@ async fn pump_sealed(
     while let Some(chunk) = stream.next().await {
         match chunk {
             Ok(bytes) if bytes.is_empty() => {}
-            Ok(bytes) => match sealer.data(&bytes) {
-                Ok(frames) => {
-                    if !send(frames).await {
-                        return; // consumer went away
+            Ok(bytes) => {
+                if let Some(scanner) = scanner.as_mut() {
+                    scanner.push(&bytes);
+                }
+                match sealer.data(&bytes) {
+                    Ok(frames) => {
+                        if !send(frames).await {
+                            return; // consumer went away
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "seal response chunk");
+                        return;
                     }
                 }
-                Err(err) => {
-                    warn!(error = %err, "seal response chunk");
-                    return;
-                }
-            },
+            }
             Err(err) => {
                 // Leave the stream without a final frame: the consumer reports truncation.
                 warn!(error = %err, "engine response stream failed");
                 let _ = tx.send(Err(Box::new(err))).await;
                 return;
             }
+        }
+    }
+    if let (Some((id, store)), Some(scanner)) = (usage, scanner) {
+        if let Some(found) = scanner.finish() {
+            store.put(&id, found);
         }
     }
     if let Ok(frame) = sealer.finish() {

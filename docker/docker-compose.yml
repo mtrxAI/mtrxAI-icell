@@ -41,6 +41,8 @@ services:
       ALLOW_PLAINTEXT_INFERENCE: ${ALLOW_PLAINTEXT_INFERENCE:-true}
       E2EE_ROTATE_SECS: ${E2EE_ROTATE_SECS:-86400}
       CELL_ATTESTATION: ${CELL_ATTESTATION:-none}
+      CELL_TPM_PCRS: ${CELL_TPM_PCRS:-0,1,2,3,4,5,6,7}
+      CELL_GUARD: ${CELL_GUARD:-enforce}
       HF_TOKEN: ${HF_TOKEN:-}
       LLAMA_EXTRA_ARGS: ${LLAMA_EXTRA_ARGS:-}
       HTTPS_PORT: "8443"
@@ -54,6 +56,15 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     ulimits:
       core: 0
+      # Lets icell mlock its sealed-E2EE key (keeps it out of swap).
+      memlock: 1048576
+    # CELL_ATTESTATION=tpm: map the host TPM (resource manager) and its group, e.g.
+    # devices:
+    #   - /dev/tpmrm0:/dev/tpmrm0
+    # group_add:
+    #   - "${TPM_GID:-tss}"
+    # The intrusion guard treats any process entering the cell (docker exec, nsenter) or any
+    # debugger as an attack: it wipes the key and stops. Use HTTP health checks, never exec.
     pids_limit: 512
     deploy:
       resources:
