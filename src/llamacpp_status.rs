@@ -1,3 +1,4 @@
+use crate::config::Config;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -109,39 +110,29 @@ pub fn unloaded_status_json() -> Value {
     })
 }
 
-pub async fn fetch_router_models(upstream_base: &str, reload: bool) -> Option<Value> {
+pub async fn fetch_router_models(config: &Config, reload: bool) -> Option<Value> {
+    let upstream_base = config.upstream_base();
     let base = upstream_base.trim_end_matches('/');
     let url = if reload {
         format!("{base}/models?reload=1")
     } else {
         format!("{base}/models")
     };
-    let resp = router_http_client().get(&url).send().await.ok()?;
+    let client = config
+        .engine_client(std::time::Duration::from_secs(30))
+        .ok()?;
+    let resp = client.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
     resp.json::<Value>().await.ok()
 }
 
-pub async fn fetch_router_model_states(upstream_base: &str) -> HashMap<String, String> {
-    fetch_router_model_states_with_reload(upstream_base, false).await
-}
-
-pub async fn fetch_router_model_states_with_reload(
-    upstream_base: &str,
-    reload: bool,
-) -> HashMap<String, String> {
-    let Some(payload) = fetch_router_models(upstream_base, reload).await else {
+pub async fn fetch_router_model_states(config: &Config) -> HashMap<String, String> {
+    let Some(payload) = fetch_router_models(config, false).await else {
         return HashMap::new();
     };
     parse_router_model_states(&payload)
-}
-
-fn router_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap_or_default()
 }
 
 fn gguf_stem(filename: &str) -> &str {

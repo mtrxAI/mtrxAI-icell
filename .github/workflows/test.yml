@@ -18,12 +18,30 @@ jobs:
         with:
           path: mtrxAI-icell
 
+      - name: Resolve mtrxAI-common ref
+        id: common_ref
+        env:
+          TOKEN: ${{ secrets.MTRXAI_COMMON_READ_TOKEN || github.token }}
+          OWNER: ${{ github.repository_owner }}
+          CANDIDATES: ${{ format('{0} {1} {2} {3}', vars.MTRXAI_COMMON_REF, github.head_ref, github.base_ref, github.ref_name) }}
+        run: |
+          # Same-named branch in mtrxAI-common first (icell and common change together), then main.
+          for ref in ${CANDIDATES} main; do
+            if git ls-remote --exit-code --heads "https://x-access-token:${TOKEN}@github.com/${OWNER}/mtrxAI-common.git" "refs/heads/${ref}" >/dev/null 2>&1; then
+              echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
+              echo "Using mtrxAI-common@${ref}"
+              exit 0
+            fi
+          done
+          echo "::error::no usable mtrxAI-common ref" >&2
+          exit 1
+
       - name: Checkout common
         uses: actions/checkout@v4
         with:
           repository: ${{ format('{0}/mtrxAI-common', github.repository_owner) }}
           path: mtrxAI-common
-          ref: ${{ vars.MTRXAI_COMMON_REF || 'main' }}
+          ref: ${{ steps.common_ref.outputs.ref }}
           token: ${{ secrets.MTRXAI_COMMON_READ_TOKEN || github.token }}
 
       - uses: dtolnay/rust-toolchain@stable
@@ -33,6 +51,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: mtrxAI-icell
+
+      - name: Install software TPM (icell TPM evidence test)
+        run: sudo apt-get update -q && sudo apt-get install -y -q swtpm
 
       - name: fmt
         run: cargo fmt --check
