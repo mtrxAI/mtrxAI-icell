@@ -15,14 +15,19 @@ pub fn is_mmproj(name: &str) -> bool {
 
 /// Stored name of the projector that belongs to `model_filename`.
 pub fn sidecar_name(model_filename: &str) -> String {
-    let stem = model_filename.strip_suffix(".gguf").unwrap_or(model_filename);
+    let stem = model_filename
+        .strip_suffix(".gguf")
+        .unwrap_or(model_filename);
     format!("{stem}.mmproj.gguf")
 }
 
 /// Projector for a model file: `<stem>.mmproj.gguf`, else `mmproj-<stem>.gguf` (ggml-org naming).
 /// `LLAMA_NO_MMPROJ=1` turns image input off.
 pub fn find_for_model(model_path: &Path) -> Option<PathBuf> {
-    if std::env::var("LLAMA_NO_MMPROJ").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false) {
+    if std::env::var("LLAMA_NO_MMPROJ")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
         return None;
     }
     let name = model_path.file_name()?.to_str()?;
@@ -46,7 +51,10 @@ mod tests {
         assert!(is_mmproj("mmproj-F16.gguf"));
         assert!(is_mmproj("gemma-3-4b-it-Q4_K_M.mmproj.gguf"));
         assert!(!is_mmproj("gemma-3-4b-it-Q4_K_M.gguf"));
-        assert_eq!(sidecar_name("gemma-3-4b-it-Q4_K_M.gguf"), "gemma-3-4b-it-Q4_K_M.mmproj.gguf");
+        assert_eq!(
+            sidecar_name("gemma-3-4b-it-Q4_K_M.gguf"),
+            "gemma-3-4b-it-Q4_K_M.mmproj.gguf"
+        );
     }
 
     #[test]
@@ -64,8 +72,14 @@ mod tests {
         // A generic projector from another pull is never attached to an unrelated model.
         std::fs::write(dir.join("mmproj-F16.gguf"), b"x").unwrap();
 
-        assert_eq!(find_for_model(&vision), Some(dir.join("gemma-3-4b-it-Q4_K_M.mmproj.gguf")));
-        assert_eq!(find_for_model(&ggml), Some(dir.join("mmproj-SmolVLM-500M-Q8_0.gguf")));
+        assert_eq!(
+            find_for_model(&vision),
+            Some(dir.join("gemma-3-4b-it-Q4_K_M.mmproj.gguf"))
+        );
+        assert_eq!(
+            find_for_model(&ggml),
+            Some(dir.join("mmproj-SmolVLM-500M-Q8_0.gguf"))
+        );
         assert_eq!(find_for_model(&text), None);
         assert_eq!(find_for_model(&dir.join("mmproj-F16.gguf")), None);
         let _ = std::fs::remove_dir_all(&dir);
