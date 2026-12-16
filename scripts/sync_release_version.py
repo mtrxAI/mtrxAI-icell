@@ -27,15 +27,13 @@ def read_release_config() -> dict[str, str]:
     text = _read_text(RELEASE_TOML)
     version = _require_match(r'^version\s*=\s*"([^"]+)"', text, "version")
     registry = _require_match(r'^registry\s*=\s*"([^"]+)"', text, "docker.registry")
-    icell_llamacpp_image = _require_match(
-        r'^icell_llamacpp_image\s*=\s*"([^"]+)"', text, "docker.icell_llamacpp_image"
-    )
-    ollama_image = _require_match(r'^ollama_image\s*=\s*"([^"]+)"', text, "docker.ollama_image")
+    icell_image = _require_match(r'^icell_image\s*=\s*"([^"]+)"', text, "docker.icell_image")
+    legacy = re.search(r'^legacy_icell_image\s*=\s*"([^"]+)"', text, re.MULTILINE)
     return {
         "version": version,
         "docker_registry": registry.rstrip("/"),
-        "docker_icell_llamacpp_image": icell_llamacpp_image,
-        "docker_ollama_image": ollama_image,
+        "docker_icell_image": icell_image,
+        "docker_legacy_icell_image": legacy.group(1) if legacy else "",
     }
 
 
@@ -89,12 +87,12 @@ def print_env() -> None:
     cfg = read_release_config()
     registry = cfg["docker_registry"]
     version = cfg["version"]
-    icell_llamacpp = cfg["docker_icell_llamacpp_image"]
-    ollama = cfg["docker_ollama_image"]
+    icell = cfg["docker_icell_image"]
+    legacy = cfg["docker_legacy_icell_image"]
     print(f"MTRXAI_VERSION={version}")
     print(f"MTRXAI_DOCKER_REGISTRY={registry}")
-    print(f"MTRXAI_DOCKER_ICELL_LLAMACPP_IMAGE={registry}/{icell_llamacpp}")
-    print(f"MTRXAI_DOCKER_OLLAMA_IMAGE={registry}/{ollama}")
+    print(f"MTRXAI_DOCKER_ICELL_IMAGE={registry}/{icell}")
+    print(f"MTRXAI_DOCKER_LEGACY_ICELL_IMAGE={registry}/{legacy}" if legacy else "MTRXAI_DOCKER_LEGACY_ICELL_IMAGE=")
 
 
 def main() -> None:

@@ -9,19 +9,14 @@ use std::path::Path;
 use tracing::warn;
 
 pub async fn load_model(config: &Config, engine: &mut EngineHandle, model_ref: &str) -> Result<()> {
-    if config.is_llamacpp() {
-        load_llamacpp(config, engine, model_ref).await
-    } else {
-        super::ollama_lifecycle::load_model(config, model_ref).await
-    }
+    load_llamacpp(config, engine, model_ref).await
 }
 
-pub async fn unload_model(config: &Config, engine: &mut EngineHandle) -> Result<()> {
-    if config.is_llamacpp() {
-        unload_llamacpp(engine).await
-    } else {
-        super::ollama_lifecycle::unload_all(config).await
-    }
+pub async fn unload_model(engine: &mut EngineHandle) -> Result<()> {
+    engine
+        .restart_mode(LlamaMode::Router)
+        .await
+        .context("restart llama-server in router mode")
 }
 
 pub async fn delete_model(
@@ -29,19 +24,11 @@ pub async fn delete_model(
     engine: &mut EngineHandle,
     model_ref: &str,
 ) -> Result<()> {
-    if config.is_llamacpp() {
-        delete_llamacpp(config, engine, model_ref).await
-    } else {
-        super::ollama_lifecycle::delete_model(config, model_ref).await
-    }
+    delete_llamacpp(config, engine, model_ref).await
 }
 
-pub async fn register_after_pull(config: &Config, gguf_path: &Path) -> Result<String> {
-    if config.is_llamacpp() {
-        Ok(super::model_id_from_path(gguf_path, &config.models_dir))
-    } else {
-        super::ollama_lifecycle::create_from_gguf(config, gguf_path).await
-    }
+pub fn register_after_pull(config: &Config, gguf_path: &Path) -> String {
+    super::model_id_from_path(gguf_path, &config.models_dir)
 }
 
 pub async fn auto_load_after_pull(
@@ -60,9 +47,10 @@ async fn load_llamacpp(config: &Config, engine: &mut EngineHandle, model_ref: &s
         bail!("model file not found: {}", model_path.display());
     }
 
-    let use_router = engine
-        .llama()
-        .is_some_and(|llama| llama.mode() == LlamaMode::Router);
+    // The router cannot attach a projector to a model in a flat models folder: vision models
+    // always get a dedicated llama-server with `--mmproj`.
+    let has_mmproj = super::mmproj::find_for_model(&model_path).is_some();
+    let use_router = !has_mmproj && engine.mode() == LlamaMode::Router;
     if use_router {
         match llamacpp_router_load(config, &filename).await {
             Ok(()) => return Ok(()),
@@ -76,8 +64,7 @@ async fn load_llamacpp(config: &Config, engine: &mut EngineHandle, model_ref: &s
         }
     }
 
-    let llama = engine.llama().context("llama engine not active")?;
-    llama
+    engine
         .restart_mode(LlamaMode::Model {
             path: model_path.display().to_string(),
         })
@@ -86,44 +73,39 @@ async fn load_llamacpp(config: &Config, engine: &mut EngineHandle, model_ref: &s
     Ok(())
 }
 
-async fn unload_llamacpp(engine: &mut EngineHandle) -> Result<()> {
-    let llama = engine.llama().context("llama engine not active")?;
-    llama
-        .restart_mode(LlamaMode::Router)
-        .await
-        .context("restart llama-server in router mode")?;
-    Ok(())
-}
-
 async fn delete_llamacpp(
     config: &Config,
     engine: &mut EngineHandle,
     model_ref: &str,
 ) -> Result<()> {
-    use std::path::PathBuf;
     use tokio::fs;
 
     let filename = normalize_gguf_filename(model_ref)?;
     super::validate_filename(&filename)?;
     let path = super::safe_join(&config.models_dir, &filename)?;
 
-    if let Some(llama) = engine.llama() {
-        if let LlamaMode::Model { path: loaded } = llama.mode() {
-            if PathBuf::from(&loaded) == path {
-                llama.restart_mode(LlamaMode::Router).await.ok();
-            }
+    if let LlamaMode::Model { path: loaded } = engine.mode() {
+        if Path::new(&loaded) == path {
+            engine.restart_mode(LlamaMode::Router).await.ok();
         }
     }
 
+    let projector = super::mmproj::find_for_model(&path);
     fs::remove_file(&path)
         .await
         .with_context(|| format!("delete {}", path.display()))?;
+    if let Some(p) = projector.filter(|p| {
+        p.file_name().and_then(|n| n.to_str())
+            == Some(super::mmproj::sidecar_name(&filename).as_str())
+    }) {
+        let _ = fs::remove_file(p).await;
+    }
     Ok(())
 }
 
 pub async fn llamacpp_router_load(config: &Config, model_ref: &str) -> Result<()> {
-    let upstream = config.llama_upstream_base();
-    let payload = fetch_router_models(&upstream, true)
+    let upstream = config.upstream_base();
+    let payload = fetch_router_models(config, true)
         .await
         .context("reload llama-server router model catalog")?;
 
@@ -140,10 +122,7 @@ pub async fn llamacpp_router_load(config: &Config, model_ref: &str) -> Result<()
     }
 
     let url = format!("{upstream}/models/load");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .context("build llama-server load client")?;
+    let client = config.engine_client(std::time::Duration::from_secs(120))?;
     let resp = client
         .post(&url)
         .json(&serde_json::json!({ "model": router_id }))

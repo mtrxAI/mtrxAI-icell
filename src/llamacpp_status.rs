@@ -1,3 +1,4 @@
+use crate::config::Config;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -109,39 +110,29 @@ pub fn unloaded_status_json() -> Value {
     })
 }
 
-pub async fn fetch_router_models(upstream_base: &str, reload: bool) -> Option<Value> {
+pub async fn fetch_router_models(config: &Config, reload: bool) -> Option<Value> {
+    let upstream_base = config.upstream_base();
     let base = upstream_base.trim_end_matches('/');
     let url = if reload {
         format!("{base}/models?reload=1")
     } else {
         format!("{base}/models")
     };
-    let resp = router_http_client().get(&url).send().await.ok()?;
+    let client = config
+        .engine_client(std::time::Duration::from_secs(30))
+        .ok()?;
+    let resp = client.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
     resp.json::<Value>().await.ok()
 }
 
-pub async fn fetch_router_model_states(upstream_base: &str) -> HashMap<String, String> {
-    fetch_router_model_states_with_reload(upstream_base, false).await
-}
-
-pub async fn fetch_router_model_states_with_reload(
-    upstream_base: &str,
-    reload: bool,
-) -> HashMap<String, String> {
-    let Some(payload) = fetch_router_models(upstream_base, reload).await else {
+pub async fn fetch_router_model_states(config: &Config) -> HashMap<String, String> {
+    let Some(payload) = fetch_router_models(config, false).await else {
         return HashMap::new();
     };
     parse_router_model_states(&payload)
-}
-
-fn router_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap_or_default()
 }
 
 fn gguf_stem(filename: &str) -> &str {
@@ -207,12 +198,15 @@ pub fn collect_model_ids(models_dir: &str, router_states: &HashMap<String, Strin
                 continue;
             }
             if let Some(id) = path.file_name().and_then(|n| n.to_str()) {
-                ids.insert(id.to_string());
+                // Projectors are not models: they ride along with their vision model.
+                if !crate::models::mmproj::is_mmproj(id) {
+                    ids.insert(id.to_string());
+                }
             }
         }
     }
     for id in router_states.keys() {
-        if id.to_ascii_lowercase().ends_with(".gguf") {
+        if id.to_ascii_lowercase().ends_with(".gguf") && !crate::models::mmproj::is_mmproj(id) {
             ids.insert(id.clone());
         }
     }
@@ -231,6 +225,17 @@ pub fn model_entry(id: &str, loaded: bool) -> Value {
     })
 }
 
+/// Model entry, flagged `vision` when a paired projector sits next to the model file.
+pub fn model_entry_in(models_dir: &str, id: &str, loaded: bool) -> Value {
+    let mut v = model_entry(id, loaded);
+    let vision =
+        crate::models::mmproj::find_for_model(&std::path::Path::new(models_dir).join(id)).is_some();
+    if vision {
+        v["vision"] = serde_json::json!(true);
+    }
+    v
+}
+
 pub fn build_v1_models_payload(
     models_dir: &str,
     single_model_path: Option<&str>,
@@ -241,7 +246,7 @@ pub fn build_v1_models_payload(
         .iter()
         .map(|id| {
             let loaded = is_model_loaded(id, single_model_path, router_states);
-            model_entry(id, loaded)
+            model_entry_in(models_dir, id, loaded)
         })
         .collect();
     serde_json::json!({ "object": "list", "data": data })
@@ -250,6 +255,31 @@ pub fn build_v1_models_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projectors_are_hidden_and_mark_vision_models() {
+        let dir = std::env::temp_dir().join(format!("icell-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "gemma-3-4b-it-Q4_K_M.gguf",
+            "gemma-3-4b-it-Q4_K_M.mmproj.gguf",
+            "llama-3.2-1b-Q4_K_M.gguf",
+            "mmproj-F16.gguf",
+        ] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let d = dir.display().to_string();
+        let v = build_v1_models_payload(&d, None, &HashMap::new());
+        let data = v["data"].as_array().unwrap();
+        let ids: Vec<&str> = data.iter().map(|m| m["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            vec!["gemma-3-4b-it-Q4_K_M.gguf", "llama-3.2-1b-Q4_K_M.gguf"]
+        );
+        assert_eq!(data[0]["vision"], true);
+        assert!(data[1].get("vision").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_router_status_object_and_string() {
