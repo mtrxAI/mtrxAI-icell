@@ -1,4 +1,5 @@
 mod lifecycle;
+pub(crate) mod mmproj;
 
 #[cfg(test)]
 mod tests;
@@ -327,14 +328,25 @@ impl ModelsService {
 
         let single = files.len() == 1;
         let mut written_paths = Vec::new();
+        let mut primary_name: Option<String> = None;
         for hf_file in files {
             let target_name = if single {
                 pull.filename
                     .clone()
                     .unwrap_or_else(|| hf_file.rfilename.clone())
+            } else if mmproj::is_mmproj(&hf_file.rfilename) {
+                // Model files come first; store the projector under the model's name so the
+                // pairing survives other pulls into the same folder.
+                match &primary_name {
+                    Some(primary) => mmproj::sidecar_name(primary),
+                    None => hf_file.rfilename.clone(),
+                }
             } else {
                 hf_file.rfilename.clone()
             };
+            if primary_name.is_none() && !mmproj::is_mmproj(&target_name) {
+                primary_name = Some(target_name.clone());
+            }
             let path = self
                 .download_gguf(&pull.repo, &hf_file.rfilename, &target_name)
                 .await?;
@@ -342,7 +354,14 @@ impl ModelsService {
         }
 
         let primary = written_paths
-            .first()
+            .iter()
+            .find(|p| {
+                !p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(mmproj::is_mmproj)
+                    .unwrap_or(false)
+            })
+            .or_else(|| written_paths.first())
             .cloned()
             .context("missing downloaded path")?;
 

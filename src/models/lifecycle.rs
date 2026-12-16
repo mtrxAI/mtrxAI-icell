@@ -47,7 +47,10 @@ async fn load_llamacpp(config: &Config, engine: &mut EngineHandle, model_ref: &s
         bail!("model file not found: {}", model_path.display());
     }
 
-    let use_router = engine.mode() == LlamaMode::Router;
+    // The router cannot attach a projector to a model in a flat models folder: vision models
+    // always get a dedicated llama-server with `--mmproj`.
+    let has_mmproj = super::mmproj::find_for_model(&model_path).is_some();
+    let use_router = !has_mmproj && engine.mode() == LlamaMode::Router;
     if use_router {
         match llamacpp_router_load(config, &filename).await {
             Ok(()) => return Ok(()),
@@ -87,9 +90,16 @@ async fn delete_llamacpp(
         }
     }
 
+    let projector = super::mmproj::find_for_model(&path);
     fs::remove_file(&path)
         .await
         .with_context(|| format!("delete {}", path.display()))?;
+    if let Some(p) = projector.filter(|p| {
+        p.file_name().and_then(|n| n.to_str())
+            == Some(super::mmproj::sidecar_name(&filename).as_str())
+    }) {
+        let _ = fs::remove_file(p).await;
+    }
     Ok(())
 }
 

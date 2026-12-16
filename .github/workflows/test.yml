@@ -20,21 +20,22 @@ jobs:
 
       - name: Resolve mtrxAI-common ref
         id: common_ref
+        shell: bash
         env:
-          TOKEN: ${{ secrets.MTRXAI_COMMON_READ_TOKEN || github.token }}
-          OWNER: ${{ github.repository_owner }}
-          CANDIDATES: ${{ format('{0} {1} {2} {3}', vars.MTRXAI_COMMON_REF, github.head_ref, github.base_ref, github.ref_name) }}
+          GH_TOKEN: ${{ secrets.MTRXAI_COMMON_READ_TOKEN || github.token }}
+          # First existing ref wins: explicit input, repo variable, same-named branch (PR head or
+          # pushed branch), the PR's base branch (e.g. version/0.6.0), then main.
+          CANDIDATES: ${{ inputs.common_ref }} ${{ vars.MTRXAI_COMMON_REF }} ${{ github.head_ref }} ${{ github.ref_name }} ${{ github.base_ref }} main
         run: |
-          # Same-named branch in mtrxAI-common first (icell and common change together), then main.
-          for ref in ${CANDIDATES} main; do
-            if git ls-remote --exit-code --heads "https://x-access-token:${TOKEN}@github.com/${OWNER}/mtrxAI-common.git" "refs/heads/${ref}" >/dev/null 2>&1; then
-              echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
-              echo "Using mtrxAI-common@${ref}"
+          repo="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository_owner }}/mtrxAI-common.git"
+          for ref in $CANDIDATES; do
+            if [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || git ls-remote --exit-code "$repo" "refs/heads/$ref" "refs/tags/$ref" >/dev/null 2>&1; then
+              echo "ref=$ref" >> "$GITHUB_OUTPUT"
+              echo "mtrxAI-common ref: $ref"
               exit 0
             fi
           done
-          echo "::error::no usable mtrxAI-common ref" >&2
-          exit 1
+          echo "ref=main" >> "$GITHUB_OUTPUT"
 
       - name: Checkout common
         uses: actions/checkout@v4
