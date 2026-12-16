@@ -237,7 +237,8 @@ pub fn model_entry(id: &str, loaded: bool) -> Value {
 /// Model entry, flagged `vision` when a paired projector sits next to the model file.
 pub fn model_entry_in(models_dir: &str, id: &str, loaded: bool) -> Value {
     let mut v = model_entry(id, loaded);
-    let vision = crate::models::mmproj::find_for_model(&std::path::Path::new(models_dir).join(id)).is_some();
+    let vision =
+        crate::models::mmproj::find_for_model(&std::path::Path::new(models_dir).join(id)).is_some();
     if vision {
         v["vision"] = serde_json::json!(true);
     }
@@ -268,14 +269,22 @@ mod tests {
     fn projectors_are_hidden_and_mark_vision_models() {
         let dir = std::env::temp_dir().join(format!("icell-status-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for f in ["gemma-3-4b-it-Q4_K_M.gguf", "gemma-3-4b-it-Q4_K_M.mmproj.gguf", "llama-3.2-1b-Q4_K_M.gguf", "mmproj-F16.gguf"] {
+        for f in [
+            "gemma-3-4b-it-Q4_K_M.gguf",
+            "gemma-3-4b-it-Q4_K_M.mmproj.gguf",
+            "llama-3.2-1b-Q4_K_M.gguf",
+            "mmproj-F16.gguf",
+        ] {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
         let d = dir.display().to_string();
         let v = build_v1_models_payload(&d, None, &HashMap::new());
         let data = v["data"].as_array().unwrap();
         let ids: Vec<&str> = data.iter().map(|m| m["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, vec!["gemma-3-4b-it-Q4_K_M.gguf", "llama-3.2-1b-Q4_K_M.gguf"]);
+        assert_eq!(
+            ids,
+            vec!["gemma-3-4b-it-Q4_K_M.gguf", "llama-3.2-1b-Q4_K_M.gguf"]
+        );
         assert_eq!(data[0]["vision"], true);
         assert!(data[1].get("vision").is_none());
         let _ = std::fs::remove_dir_all(&dir);

@@ -124,7 +124,8 @@ async fn delete_llamacpp(
         .await
         .with_context(|| format!("delete {}", path.display()))?;
     if let Some(p) = projector.filter(|p| {
-        p.file_name().and_then(|n| n.to_str()) == Some(super::mmproj::sidecar_name(&filename).as_str())
+        p.file_name().and_then(|n| n.to_str())
+            == Some(super::mmproj::sidecar_name(&filename).as_str())
     }) {
         let _ = fs::remove_file(p).await;
     }

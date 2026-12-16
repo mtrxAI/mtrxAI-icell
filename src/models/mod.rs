@@ -314,7 +314,12 @@ impl ModelsService {
 
         let primary = written_paths
             .iter()
-            .find(|p| !p.file_name().and_then(|n| n.to_str()).map(mmproj::is_mmproj).unwrap_or(false))
+            .find(|p| {
+                !p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(mmproj::is_mmproj)
+                    .unwrap_or(false)
+            })
             .or_else(|| written_paths.first())
             .cloned()
             .context("missing downloaded path")?;

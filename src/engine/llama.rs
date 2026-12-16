@@ -79,7 +79,9 @@ impl LlamaEngine {
             LlamaMode::Model { path } => {
                 cmd.arg("--model").arg(path);
                 // Vision models: attach the paired projector so chat requests accept images.
-                if let Some(mmproj) = crate::models::mmproj::find_for_model(std::path::Path::new(path)) {
+                if let Some(mmproj) =
+                    crate::models::mmproj::find_for_model(std::path::Path::new(path))
+                {
                     info!(mmproj = %mmproj.display(), "enabling image input");
                     cmd.arg("--mmproj").arg(mmproj);
                 }
