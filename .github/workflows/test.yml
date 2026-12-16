@@ -18,12 +18,31 @@ jobs:
         with:
           path: mtrxAI-icell
 
+      - name: Resolve mtrxAI-common ref
+        id: common_ref
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.MTRXAI_COMMON_READ_TOKEN || github.token }}
+          # First existing ref wins: explicit input, repo variable, same-named branch (PR head or
+          # pushed branch), the PR's base branch (e.g. version/0.6.0), then main.
+          CANDIDATES: ${{ inputs.common_ref }} ${{ vars.MTRXAI_COMMON_REF }} ${{ github.head_ref }} ${{ github.ref_name }} ${{ github.base_ref }} main
+        run: |
+          repo="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository_owner }}/mtrxAI-common.git"
+          for ref in $CANDIDATES; do
+            if [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || git ls-remote --exit-code "$repo" "refs/heads/$ref" "refs/tags/$ref" >/dev/null 2>&1; then
+              echo "ref=$ref" >> "$GITHUB_OUTPUT"
+              echo "mtrxAI-common ref: $ref"
+              exit 0
+            fi
+          done
+          echo "ref=main" >> "$GITHUB_OUTPUT"
+
       - name: Checkout common
         uses: actions/checkout@v4
         with:
           repository: ${{ format('{0}/mtrxAI-common', github.repository_owner) }}
           path: mtrxAI-common
-          ref: ${{ vars.MTRXAI_COMMON_REF || 'main' }}
+          ref: ${{ steps.common_ref.outputs.ref }}
           token: ${{ secrets.MTRXAI_COMMON_READ_TOKEN || github.token }}
 
       - uses: dtolnay/rust-toolchain@stable
