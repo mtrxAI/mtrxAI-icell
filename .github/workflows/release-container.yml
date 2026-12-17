@@ -166,10 +166,17 @@ jobs:
             echo "Pushed ${MTRXAI_DOCKER_ICELL_IMAGE}:${TAG}"
           done
 
+      # The tarball is only a convenience copy for dry runs: when the image is
+      # pushed to Docker Hub nothing downloads it, so skip the upload and keep
+      # the org's Actions artifact storage quota free (the CUDA image alone is ~2.6 GB).
       - uses: actions/upload-artifact@v4
+        if: >-
+          !((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+            (github.event_name == 'workflow_dispatch' && inputs.push_docker))
         with:
           name: icell-docker-${{ matrix.variant }}-linux-${{ matrix.arch }}
           if-no-files-found: error
+          retention-days: 3
           path: |
             mtrxAI-icell/release/docker/mtrx-icell-image-${{ matrix.variant }}-${{ matrix.arch }}.tar.gz
 
