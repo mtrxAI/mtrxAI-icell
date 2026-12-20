@@ -1,7 +1,9 @@
-# Canonical release version for the inference cell containers.
-version = "0.2.1"
+# Canonical release version for the inference cell container.
+version = "0.6.0"
 
 [docker]
 registry = "docker.io/mtrxai"
-icell_llamacpp_image = "mtrx-icell-llamacpp"
-ollama_image = "mtrx-icell-ollama"
+# Single distribution (llama.cpp engine).
+icell_image = "mtrx-icell"
+# Legacy name, pushed as an alias of icell_image during the transition. Remove after 0.6.0.
+legacy_icell_image = "mtrx-icell-llamacpp"

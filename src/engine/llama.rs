@@ -6,6 +6,18 @@ use tracing::info;
 #[cfg(unix)]
 use tracing::warn;
 
+/// Environment variables the engine may inherit (GPU runtime and dynamic linking only).
+const PASSTHROUGH_ENV: &[&str] = &[
+    "PATH",
+    "LD_LIBRARY_PATH",
+    "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "GGML_CUDA_ENABLE_UNIFIED_MEMORY",
+    "TZ",
+];
+const PASSTHROUGH_ENV_PREFIXES: &[&str] = &["NVIDIA_", "GGML_VK_", "GGML_SYCL_"];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LlamaMode {
     Router,
@@ -49,10 +61,6 @@ impl LlamaEngine {
         }
     }
 
-    pub fn upstream_base(&self) -> String {
-        self.config.llama_upstream_base()
-    }
-
     async fn start_mode(&mut self, mode: LlamaMode) -> Result<()> {
         if let Err(err) = std::fs::create_dir_all(&self.config.models_dir) {
             tracing::warn!(
@@ -66,7 +74,10 @@ impl LlamaEngine {
         cmd.arg("--host")
             .arg(&self.config.llama_host)
             .arg("--port")
-            .arg(self.config.llama_port.to_string());
+            .arg(self.config.llama_port.to_string())
+            // Never expose or persist conversation state from inside the cell.
+            .arg("--no-webui")
+            .arg("--no-slots");
 
         match &mode {
             LlamaMode::Router => {
@@ -78,21 +89,47 @@ impl LlamaEngine {
             }
             LlamaMode::Model { path } => {
                 cmd.arg("--model").arg(path);
+                // Vision models: attach the paired projector so chat requests accept images.
+                if let Some(mmproj) =
+                    crate::models::mmproj::find_for_model(std::path::Path::new(path))
+                {
+                    info!(mmproj = %mmproj.display(), "enabling image input");
+                    cmd.arg("--mmproj").arg(mmproj);
+                }
             }
-        }
-
-        if let Some(api_key) = &self.config.llama_api_key {
-            cmd.arg("--api-key").arg(api_key);
         }
 
         for arg in &self.config.llama_extra_args {
             cmd.arg(arg);
         }
 
-        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        // Start from an empty environment: llama-server reads LLAMA_ARG_* variables, so an
+        // inherited LLAMA_ARG_ENDPOINT_SLOTS / LLAMA_ARG_SLOT_SAVE_PATH / LLAMA_ARG_TOOLS
+        // set on the container would silently bypass the flag allowlist above.
+        cmd.env_clear();
+        for key in PASSTHROUGH_ENV {
+            if let Ok(value) = std::env::var(key) {
+                cmd.env(key, value);
+            }
+        }
+        for (key, value) in std::env::vars() {
+            if PASSTHROUGH_ENV_PREFIXES
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+            {
+                cmd.env(key, value);
+            }
+        }
+        // Key the engine with a per-boot secret (env, not argv: argv is world-readable in /proc).
+        cmd.env("LLAMA_API_KEY", &self.config.engine_api_key);
         cmd.env("HOME", "/tmp");
         cmd.env("HF_HOME", "/tmp/huggingface");
         cmd.env("XDG_CACHE_HOME", "/tmp/.cache");
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        crate::privilege::harden_child(&mut cmd);
 
         info!(
             bin = %self.config.llama_server_bin,
@@ -111,11 +148,8 @@ impl LlamaEngine {
     }
 
     async fn wait_for_health(&mut self) -> Result<()> {
-        let url = self.config.llama_health_url();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .context("build health check client")?;
+        let url = self.config.health_url();
+        let client = self.config.engine_client(Duration::from_secs(5))?;
 
         for attempt in 1..=120 {
             if self

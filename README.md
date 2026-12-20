@@ -1,29 +1,68 @@
 # mtrxAI icell (inference cell)
 
-Local LLM proxy / cell runtime (`mtrxai-icell`).
+Sealed LLM runtime (`mtrxai-icell`): a small Rust supervisor that runs **llama.cpp `llama-server`** on loopback inside the container and exposes only HTTPS `:8443`. Production **peer + icell** compose uses this image as the engine behind an attested peer.
+
+**Why a cell (vs a raw engine):** peer binary attestation does not cover the LLM process. Icell keeps the engine on loopback, refuses every engine route that can leak or persist conversations, and terminates **sealed end-to-end encryption** inside the cell so the hosting peer only relays ciphertext. Threat model and limits: [docs/SECURITY.md](docs/SECURITY.md). Attestation background: [mtrxAI-peer/docs/ATTESTATION.md](../mtrxAI-peer/docs/ATTESTATION.md).
+
+## Single distribution
+
+Since 0.5.0 there is one image, `mtrxai/mtrx-icell`, with llama.cpp as the only engine. The Ollama image (`mtrxai/mtrx-icell-ollama`) is discontinued; `mtrxai/mtrx-icell-llamacpp` is still pushed as an alias of the new image during the transition.
+
+### Migrating from the Ollama image
+
+- Replace the image with `mtrxai/mtrx-icell` and drop `INFERENCE_BACKEND`, `OLLAMA_*` and `DELETE_GGUF_AFTER_IMPORT` (icell refuses to start if `INFERENCE_BACKEND` is anything but `llamacpp`).
+- Models: Ollama's blob store (`/models/.ollama`) is not reused. Pull GGUF files again through `POST /mtrxai/v1/models/pull` (or copy `.gguf` files into the models volume).
+- The peer detects the engine from `/mtrxai/v1/info` (`engine: llamacpp`, `inference_api: openai`) and already translates Ollama-style `/api/chat` traffic to OpenAI for inference-cell servers.
+- `LLAMA_API_KEY` is gone: the engine key is generated per boot and never leaves the cell. Use `CELL_INFERENCE_TOKEN` to protect inference routes.
+
+## API surface
+
+| Route | Auth | Notes |
+|-------|------|-------|
+| `GET /mtrxai/v1/info` | none | engine, version, sealed-E2EE public key (`e2ee`), optional TEE evidence (`attestation`) |
+| `POST /mtrxai/v1/sealed` | `CELL_INFERENCE_TOKEN` if set | sealed request (`mtrxai-sealed-v1`), sealed streaming response; optional `X-Mtrxai-Request-Id` |
+| `GET /mtrxai/v1/sealed/usage/{id}` | `CELL_INFERENCE_TOKEN` if set | token counts of a sealed request (read once), for the peer's accounting |
+| `/mtrxai/v1/models/{pull,load,unload,delete}` | `CELL_ADMIN_TOKEN` (required) | model management |
+| `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/messages`, `/v1/responses`, `/tokenize`, … | `CELL_INFERENCE_TOKEN` if set | plaintext OpenAI-compatible routes; disable with `ALLOW_PLAINTEXT_INFERENCE=false` |
+| `GET /health`, `/v1/models`, `/models`, `/props` | `/health` none, others as above | read-only |
+
+Everything else on llama-server (`/slots`, `POST /props`, `/metrics`, `/lora-adapters`, `/models/load`, `/cors-proxy`, `/tools`, the web UI) answers **404**.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `CELL_ADMIN_TOKEN` / `CELL_ADMIN_TOKEN_FILE` | — (required) | admin bearer token, ≥ 24 chars |
+| `CELL_INFERENCE_TOKEN` / `_FILE` | empty | bearer token for inference routes, ≥ 24 chars, different from the admin token |
+| `ALLOW_PLAINTEXT_INFERENCE` | `true` | `false` = only sealed requests are served |
+| `E2EE_ROTATE_SECS` | `86400` | sealed key rotation (previous key accepted one more period); `0` = per process |
+| `CELL_ATTESTATION` | `none` | `tsm`: TDX / SEV-SNP quote over the E2EE key (configfs-tsm); `tpm`: TPM 2.0 quote over measured-boot PCRs |
+| `CELL_TPM_DEVICE` / `CELL_TPM_PCRS` | `/dev/tpmrm0` / `0-7` | TPM device and SHA-256 PCRs for `CELL_ATTESTATION=tpm` |
+| `CELL_GUARD` | `enforce` | intrusion guard: `enforce` wipes the key and stops on a debugger, `docker exec`/`nsenter` or `LD_PRELOAD`; `log`; `off` |
+| `LLAMA_EXTRA_ARGS` | empty | **performance flags only** (GPU layers, ctx, threads, batch, flash-attn, KV types, …) |
+| `MAX_BODY_BYTES` | 32 MiB | request body cap |
+| `MAX_CONNECTIONS` | 256 | concurrent TLS connections |
+| `MODEL_MAX_BYTES` | 80 GiB | HF pull size cap (checked before download) |
+| `HF_TOKEN` / `HF_TOKEN_FILE` | empty | gated Hugging Face models |
+| `INFERENCE_DEV` | off | development only: allows a missing admin token and a non-loopback engine |
 
 ## Build
 
 ```bash
-cargo build --release
+cargo build --release   # needs ../mtrxAI-common checked out next to this repo
+cargo test
 ```
 
 ## Docker
 
 ```bash
-docker build -f docker/Dockerfile -t mtrxai-icell .
-# or:
-scripts/build-icell-docker.sh mtrx-icell-llamacpp:local llamacpp
-scripts/build-icell-docker.sh mtrx-icell-ollama:local ollama
+scripts/build-icell-docker.sh mtrx-icell:local
+# GPU:
+LLAMA_IMAGE=ghcr.io/ggml-org/llama.cpp:server-cuda scripts/build-icell-docker.sh mtrx-icell:cuda
 ```
 
-See `docker/` for compose and smoke tests.
+See `docker/` for compose (`CELL_ADMIN_TOKEN` is required) and `docker/smoke-test.sh`.
 
 ## Release (GitHub Actions)
 
-Tag `vX.Y.Z` or run **Release Container** (`workflow_dispatch`) to build multi-arch images and push:
-
-- `mtrxai/mtrx-icell-llamacpp` (llama.cpp backend)
-- `mtrxai/mtrx-icell-ollama` (Ollama backend)
-
-Requires repo secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. Version comes from the tag, the workflow input, or [`release.toml`](release.toml).
+Tag `vX.Y.Z` or run **Release Container** (`workflow_dispatch`) to build the multi-arch CPU image `mtrxai/mtrx-icell:<version>` (plus the `mtrxai/mtrx-icell-llamacpp` alias) and the NVIDIA GPU image `mtrxai/mtrx-icell:<version>-cuda` (amd64). Requires repo secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. Version comes from the tag, the workflow input, or [`release.toml`](release.toml). CI checks out `mtrxAI-common` at `MTRXAI_COMMON_REF` if set, else the same-named branch, else the PR base branch, else `main`.
