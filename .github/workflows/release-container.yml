@@ -11,9 +11,6 @@ on:
         description: Push image to Docker Hub (mtrxai/mtrx-icell, alias mtrxai/mtrx-icell-llamacpp)
         type: boolean
         default: true
-  push:
-    tags:
-      - "v*"
 
 concurrency:
   group: icell-release-container-${{ github.ref }}
