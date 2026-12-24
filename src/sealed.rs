@@ -7,7 +7,7 @@
 use crate::attest;
 use crate::config::{AttestationMode, Config};
 use arc_swap::ArcSwap;
-use mtrxai_icell_api::{CellAttestation, CellE2eeInfo, SEALED_PATH};
+use mtrxai_icell_api::{AttestResponse, CellAttestation, CellE2eeInfo, ATTEST_PATH, SEALED_PATH};
 use mtrxai_sealed::{CellKeyPair, SealedRequest, PROTOCOL};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,9 @@ struct KeyState {
 pub struct SealedKeys {
     state: ArcSwap<KeyState>,
     replay: Mutex<ReplayCache>,
+    /// One hardware quote at a time; challenges queue behind it.
+    quote_lock: tokio::sync::Mutex<()>,
+    attestation: AttestationMode,
 }
 
 impl SealedKeys {
@@ -36,6 +39,8 @@ impl SealedKeys {
         let keys = Arc::new(Self {
             state: ArcSwap::from_pointee(first),
             replay: Mutex::new(ReplayCache::default()),
+            quote_lock: tokio::sync::Mutex::new(()),
+            attestation: config.attestation,
         });
 
         if config.e2ee_rotate_secs > 0 {
@@ -120,9 +125,59 @@ impl SealedKeys {
                 key_id: state.current.key_id().to_string(),
                 path: SEALED_PATH.trim_start_matches('/').to_string(),
                 expires_at: state.expires_at,
+                attest_path: (self.attestation != AttestationMode::None)
+                    .then(|| ATTEST_PATH.trim_start_matches('/').to_string()),
             },
             state.attestation.clone(),
         )
+    }
+
+    /// Fresh evidence for a consumer's nonce. `key_id` selects the current or previous key
+    /// (default current); `Ok(None)` when that key is unknown or the cell has no hardware
+    /// evidence.
+    pub async fn challenge(
+        &self,
+        config: &Config,
+        nonce: [u8; 32],
+        key_id: Option<&str>,
+    ) -> anyhow::Result<Option<AttestResponse>> {
+        if config.attestation == AttestationMode::None {
+            return Ok(None);
+        }
+        let key = {
+            let state = self.state.load();
+            match key_id {
+                None => Arc::clone(&state.current),
+                Some(id) if state.current.key_id() == id => Arc::clone(&state.current),
+                Some(id) => match state.previous.as_ref().filter(|k| k.key_id() == id) {
+                    Some(k) => Arc::clone(k),
+                    None => return Ok(None),
+                },
+            }
+        };
+        let pk = *key.public_key();
+        let _one_at_a_time = self.quote_lock.lock().await;
+        let config = config.clone();
+        let attestation = tokio::task::spawn_blocking(move || match config.attestation {
+            AttestationMode::Tpm => attest::tpm_challenge(
+                &config.tpm_device,
+                &config.tpm_pcrs,
+                &pk,
+                &nonce,
+                config.ima_log.as_deref(),
+                config.ima_required,
+            ),
+            AttestationMode::Tsm => attest::tsm_challenge(&pk, &nonce),
+            AttestationMode::None => unreachable!("checked above"),
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("attestation task: {e}"))??;
+        Ok(Some(AttestResponse {
+            key_id: key.key_id().to_string(),
+            public_key: key.public_key_b64(),
+            attestation,
+            issued_at: unix_now(),
+        }))
     }
 
     /// Key pair matching an envelope's key id (current or previous).

@@ -92,7 +92,11 @@ async fn main() -> Result<()> {
     )?);
 
     let sealed = sealed::SealedKeys::new(&config).await?;
-    guard::spawn(guard_mode, std::sync::Arc::clone(&sealed));
+    guard::spawn(
+        guard_mode,
+        std::sync::Arc::clone(&sealed),
+        config.llama_server_bin.clone(),
+    );
     let proxy = Arc::new(ProxyService::new(
         config.clone(),
         Arc::clone(&engine),

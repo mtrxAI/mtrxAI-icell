@@ -111,9 +111,17 @@ pub struct Config {
     pub tpm_device: String,
     /// SHA-256 PCRs quoted for `CELL_ATTESTATION=tpm`.
     pub tpm_pcrs: Vec<u8>,
+    /// Binary SHA-256 IMA log sent with challenge evidence (`CELL_IMA_LOG`; `off` disables).
+    pub ima_log: Option<String>,
+    /// True when `CELL_IMA_LOG` was set explicitly: a missing log is then an error.
+    pub ima_required: bool,
     /// Development mode: allows missing admin token and non-loopback engine.
     pub dev: bool,
 }
+
+/// Per-bank SHA-256 IMA log (kernel 5.12+). Mount `/sys/kernel/security` read-only into the
+/// cell to expose it.
+pub const DEFAULT_IMA_LOG: &str = "/sys/kernel/security/ima/binary_runtime_measurements_sha256";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttestationMode {
@@ -187,6 +195,13 @@ impl Config {
                 &std::env::var("CELL_TPM_PCRS").unwrap_or_else(|_| "0,1,2,3,4,5,6,7".into()),
             )
             .map_err(|e| anyhow::anyhow!("CELL_TPM_PCRS: {e}"))?,
+            ima_log: match std::env::var("CELL_IMA_LOG") {
+                Ok(v) if matches!(v.trim(), "" | "off" | "none") => None,
+                Ok(v) => Some(v.trim().to_string()),
+                Err(_) => Some(DEFAULT_IMA_LOG.to_string()),
+            },
+            ima_required: std::env::var("CELL_IMA_LOG")
+                .is_ok_and(|v| !matches!(v.trim(), "" | "off" | "none")),
             dev,
         };
         config.validate()?;
@@ -359,6 +374,8 @@ pub(crate) fn test_config() -> Config {
         attestation: AttestationMode::None,
         tpm_device: "/dev/tpmrm0".into(),
         tpm_pcrs: vec![0, 7],
+        ima_log: None,
+        ima_required: false,
         dev: false,
     }
 }
