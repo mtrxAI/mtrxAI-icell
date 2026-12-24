@@ -46,6 +46,8 @@ async fn main() -> Result<()> {
     tls::init_crypto_provider()?;
 
     let config = Config::from_env()?;
+    // TPM device and IMA log are root-only: open them before privileges are dropped.
+    attest::open_handles(&config);
     privilege::prepare_models_volume(&config.models_dir)?;
     privilege::harden_self()?;
     let guard_mode = guard::GuardMode::from_env()?;

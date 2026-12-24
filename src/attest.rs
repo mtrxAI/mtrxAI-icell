@@ -10,14 +10,68 @@ use mtrxai_icell_api::CellAttestation;
 use mtrxai_sealed::{attestation_report_data, encode_b64};
 use std::path::{Path, PathBuf};
 
+/// TPM device and IMA log opened while icell is still root: `/dev/tpmrm0` (root:tss 0660)
+/// and the IMA log (root 0440) are not readable once privileges are dropped.
+struct Handles {
+    tpm: Option<std::sync::Mutex<mtrxai_tpm::DeviceTransport>>,
+    ima: Option<std::sync::Mutex<std::fs::File>>,
+}
+
+static HANDLES: std::sync::OnceLock<Handles> = std::sync::OnceLock::new();
+
+/// Call before dropping privileges. Failures are reported later, when evidence is needed.
+pub fn open_handles(config: &crate::config::Config) {
+    use crate::config::AttestationMode;
+    if config.attestation != AttestationMode::Tpm {
+        return;
+    }
+    let tpm = mtrxai_tpm::DeviceTransport::open(&config.tpm_device)
+        .ok()
+        .map(std::sync::Mutex::new);
+    let ima = config
+        .ima_log
+        .as_deref()
+        .and_then(|p| std::fs::File::open(p).ok())
+        .map(std::sync::Mutex::new);
+    let _ = HANDLES.set(Handles { tpm, ima });
+}
+
+fn with_tpm<T>(
+    device: &str,
+    f: impl FnOnce(&mut dyn mtrxai_tpm::Transport) -> Result<T>,
+) -> Result<T> {
+    if let Some(held) = HANDLES.get().and_then(|h| h.tpm.as_ref()) {
+        let mut tpm = held
+            .lock()
+            .map_err(|_| anyhow::anyhow!("TPM handle poisoned"))?;
+        return f(&mut *tpm);
+    }
+    let mut tpm = mtrxai_tpm::DeviceTransport::open(device).with_context(|| {
+        format!("CELL_ATTESTATION=tpm but {device} cannot be opened (map the device into the cell)")
+    })?;
+    f(&mut tpm)
+}
+
+/// Read the whole IMA log, from the handle opened as root when there is one.
+fn read_ima_log(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if let Some(held) = HANDLES.get().and_then(|h| h.ima.as_ref()) {
+        let mut file = held
+            .lock()
+            .map_err(|_| std::io::Error::other("IMA handle poisoned"))?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut out = Vec::new();
+        file.read_to_end(&mut out)?;
+        return Ok(out);
+    }
+    std::fs::read(path)
+}
+
 /// TPM 2.0 quote over measured-boot PCRs with `extraData = SHA-256(report_data)`.
 /// Evidence is the JSON-encoded [`mtrxai_tpm::TpmQuote`], base64.
 pub fn tpm_quote(device: &str, pcrs: &[u8], public_key: &[u8; 32]) -> Result<CellAttestation> {
     let report_data = attestation_report_data(public_key);
-    let mut tpm = mtrxai_tpm::DeviceTransport::open(device).with_context(|| {
-        format!("CELL_ATTESTATION=tpm but {device} cannot be opened (map the device into the cell)")
-    })?;
-    tpm_quote_with(&mut tpm, pcrs, &report_data)
+    with_tpm(device, |tpm| tpm_quote_with(tpm, pcrs, &report_data))
 }
 
 fn tpm_quote_with(
@@ -46,13 +100,16 @@ pub fn tpm_challenge(
     ima_required: bool,
 ) -> Result<CellAttestation> {
     let report_data = attestation_report_data(public_key);
-    let mut tpm = mtrxai_tpm::DeviceTransport::open(device)
-        .with_context(|| format!("open TPM device {device}"))?;
+    let held_ima = HANDLES.get().is_some_and(|h| h.ima.is_some());
     let ima_path = match ima_log {
-        Some(path) if ima_required || Path::new(path).exists() => Some(path.to_string()),
+        Some(path) if ima_required || held_ima || Path::new(path).exists() => {
+            Some(path.to_string())
+        }
         _ => None,
     };
-    tpm_challenge_with(&mut tpm, pcrs, &report_data, nonce, ima_path.as_deref())
+    with_tpm(device, |tpm| {
+        tpm_challenge_with(tpm, pcrs, &report_data, nonce, ima_path.as_deref())
+    })
 }
 
 fn tpm_challenge_with(
@@ -68,7 +125,7 @@ fn tpm_challenge_with(
         pcrs,
         report_data,
         nonce,
-        || std::fs::read(path.as_deref().unwrap_or_default()),
+        || read_ima_log(path.as_deref().unwrap_or_default()),
         ima_log.is_some(),
     )
     .context("TPM challenge quote")?;
