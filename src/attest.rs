@@ -10,14 +10,68 @@ use mtrxai_icell_api::CellAttestation;
 use mtrxai_sealed::{attestation_report_data, encode_b64};
 use std::path::{Path, PathBuf};
 
+/// TPM device and IMA log opened while icell is still root: `/dev/tpmrm0` (root:tss 0660)
+/// and the IMA log (root 0440) are not readable once privileges are dropped.
+struct Handles {
+    tpm: Option<std::sync::Mutex<mtrxai_tpm::DeviceTransport>>,
+    ima: Option<std::sync::Mutex<std::fs::File>>,
+}
+
+static HANDLES: std::sync::OnceLock<Handles> = std::sync::OnceLock::new();
+
+/// Call before dropping privileges. Failures are reported later, when evidence is needed.
+pub fn open_handles(config: &crate::config::Config) {
+    use crate::config::AttestationMode;
+    if config.attestation != AttestationMode::Tpm {
+        return;
+    }
+    let tpm = mtrxai_tpm::DeviceTransport::open(&config.tpm_device)
+        .ok()
+        .map(std::sync::Mutex::new);
+    let ima = config
+        .ima_log
+        .as_deref()
+        .and_then(|p| std::fs::File::open(p).ok())
+        .map(std::sync::Mutex::new);
+    let _ = HANDLES.set(Handles { tpm, ima });
+}
+
+fn with_tpm<T>(
+    device: &str,
+    f: impl FnOnce(&mut dyn mtrxai_tpm::Transport) -> Result<T>,
+) -> Result<T> {
+    if let Some(held) = HANDLES.get().and_then(|h| h.tpm.as_ref()) {
+        let mut tpm = held
+            .lock()
+            .map_err(|_| anyhow::anyhow!("TPM handle poisoned"))?;
+        return f(&mut *tpm);
+    }
+    let mut tpm = mtrxai_tpm::DeviceTransport::open(device).with_context(|| {
+        format!("CELL_ATTESTATION=tpm but {device} cannot be opened (map the device into the cell)")
+    })?;
+    f(&mut tpm)
+}
+
+/// Read the whole IMA log, from the handle opened as root when there is one.
+fn read_ima_log(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if let Some(held) = HANDLES.get().and_then(|h| h.ima.as_ref()) {
+        let mut file = held
+            .lock()
+            .map_err(|_| std::io::Error::other("IMA handle poisoned"))?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut out = Vec::new();
+        file.read_to_end(&mut out)?;
+        return Ok(out);
+    }
+    std::fs::read(path)
+}
+
 /// TPM 2.0 quote over measured-boot PCRs with `extraData = SHA-256(report_data)`.
 /// Evidence is the JSON-encoded [`mtrxai_tpm::TpmQuote`], base64.
 pub fn tpm_quote(device: &str, pcrs: &[u8], public_key: &[u8; 32]) -> Result<CellAttestation> {
     let report_data = attestation_report_data(public_key);
-    let mut tpm = mtrxai_tpm::DeviceTransport::open(device).with_context(|| {
-        format!("CELL_ATTESTATION=tpm but {device} cannot be opened (map the device into the cell)")
-    })?;
-    tpm_quote_with(&mut tpm, pcrs, &report_data)
+    with_tpm(device, |tpm| tpm_quote_with(tpm, pcrs, &report_data))
 }
 
 fn tpm_quote_with(
@@ -35,20 +89,76 @@ fn tpm_quote_with(
     })
 }
 
+/// Fresh challenge evidence for `POST /mtrxai/v1/attest`: a TPM quote over `pcrs` plus the
+/// IMA PCR, bound to the key's report data and the consumer's nonce, with the IMA log.
+pub fn tpm_challenge(
+    device: &str,
+    pcrs: &[u8],
+    public_key: &[u8; 32],
+    nonce: &[u8],
+    ima_log: Option<&str>,
+    ima_required: bool,
+) -> Result<CellAttestation> {
+    let report_data = attestation_report_data(public_key);
+    let held_ima = HANDLES.get().is_some_and(|h| h.ima.is_some());
+    let ima_path = match ima_log {
+        Some(path) if ima_required || held_ima || Path::new(path).exists() => {
+            Some(path.to_string())
+        }
+        _ => None,
+    };
+    with_tpm(device, |tpm| {
+        tpm_challenge_with(tpm, pcrs, &report_data, nonce, ima_path.as_deref())
+    })
+}
+
+fn tpm_challenge_with(
+    tpm: &mut dyn mtrxai_tpm::Transport,
+    pcrs: &[u8],
+    report_data: &[u8; 64],
+    nonce: &[u8],
+    ima_log: Option<&str>,
+) -> Result<CellAttestation> {
+    let path = ima_log.map(str::to_string);
+    let evidence = mtrxai_tpm::challenge::produce(
+        tpm,
+        pcrs,
+        report_data,
+        nonce,
+        || read_ima_log(path.as_deref().unwrap_or_default()),
+        ima_log.is_some(),
+    )
+    .context("TPM challenge quote")?;
+    Ok(CellAttestation {
+        provider: mtrxai_tpm::PROVIDER.to_string(),
+        evidence: encode_b64(&serde_json::to_vec(&evidence)?),
+        report_data: encode_b64(report_data),
+    })
+}
+
 const TSM_REPORT_DIR: &str = "/sys/kernel/config/tsm/report";
 
 pub fn tsm_quote(public_key: &[u8; 32]) -> Result<CellAttestation> {
-    tsm_quote_at(Path::new(TSM_REPORT_DIR), public_key)
+    let report_data = attestation_report_data(public_key);
+    tsm_quote_at(Path::new(TSM_REPORT_DIR), &report_data, &report_data)
 }
 
-fn tsm_quote_at(base: &Path, public_key: &[u8; 32]) -> Result<CellAttestation> {
+/// TEE challenge: `inblob = SHA-512(challenge_data(report_data, nonce))`.
+pub fn tsm_challenge(public_key: &[u8; 32], nonce: &[u8]) -> Result<CellAttestation> {
+    use sha2::{Digest, Sha512};
+    let report_data = attestation_report_data(public_key);
+    let inblob: [u8; 64] =
+        Sha512::digest(mtrxai_tpm::challenge::challenge_data(&report_data, nonce)).into();
+    tsm_quote_at(Path::new(TSM_REPORT_DIR), &inblob, &report_data)
+}
+
+fn tsm_quote_at(base: &Path, inblob: &[u8; 64], report_data: &[u8; 64]) -> Result<CellAttestation> {
     if !base.is_dir() {
         bail!(
             "CELL_ATTESTATION=tsm but {} is missing (needs a TDX/SEV-SNP guest with configfs mounted)",
             base.display()
         );
     }
-    let report_data = attestation_report_data(public_key);
     let mut suffix = [0u8; 8];
     getrandom::fill(&mut suffix)
         .map_err(|e| anyhow::anyhow!("randomness for report entry name: {e}"))?;
@@ -58,7 +168,7 @@ fn tsm_quote_at(base: &Path, public_key: &[u8; 32]) -> Result<CellAttestation> {
     std::fs::create_dir(&entry)
         .with_context(|| format!("create tsm report entry {}", entry.display()))?;
     let result = (|| -> Result<CellAttestation> {
-        std::fs::write(entry.join("inblob"), report_data).context("write tsm inblob")?;
+        std::fs::write(entry.join("inblob"), inblob).context("write tsm inblob")?;
         let evidence = std::fs::read(entry.join("outblob")).context("read tsm outblob")?;
         if evidence.is_empty() {
             bail!("tsm outblob is empty");
@@ -70,7 +180,7 @@ fn tsm_quote_at(base: &Path, public_key: &[u8; 32]) -> Result<CellAttestation> {
         Ok(CellAttestation {
             provider,
             evidence: encode_b64(&evidence),
-            report_data: encode_b64(&report_data),
+            report_data: encode_b64(report_data),
         })
     })();
     let _ = std::fs::remove_dir(&entry);
@@ -123,6 +233,22 @@ mod tests {
         let key = mtrxai_sealed::CellKeyPair::generate();
         let report = attestation_report_data(key.public_key());
         let att = tpm_quote_with(&mut t, &[0, 7], &report).unwrap();
+        let nonce = [5u8; 32];
+        let log_dir = std::env::temp_dir().join(format!("icell-ima-{port}"));
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join("ima.bin");
+        let mut log = Vec::new();
+        for (d, p) in [
+            ([1u8; 32], "/usr/local/bin/mtrxai-icell"),
+            ([2u8; 32], "/app/llama-server"),
+        ] {
+            let (raw, td) = mtrxai_tpm::ima::encode_ng_entry(10, &d, p);
+            log.extend(raw);
+            mtrxai_tpm::pcr_extend(&mut t, 10, &td).unwrap();
+        }
+        std::fs::write(&log_path, &log).unwrap();
+        let challenge =
+            tpm_challenge_with(&mut t, &[0, 7], &report, &nonce, log_path.to_str()).unwrap();
         let _ = child.kill();
         let _ = child.wait();
 
@@ -132,12 +258,22 @@ mod tests {
             .decode(&att.evidence)
             .unwrap();
         let quote: mtrxai_tpm::TpmQuote = serde_json::from_slice(&raw).unwrap();
-        assert!(mtrxai_tpm::verify(&quote, &report).is_ok());
+        let v = mtrxai_tpm::verify(&quote, &report).unwrap();
+
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(&challenge.evidence)
+            .unwrap();
+        let ev: mtrxai_tpm::challenge::ChallengeEvidence = serde_json::from_slice(&raw).unwrap();
+        let policy = mtrxai_tpm::challenge::ChallengePolicy::default();
+        let ok = mtrxai_tpm::challenge::verify_challenge(&ev, &report, &nonce, &policy).unwrap();
+        assert_eq!(ok.boot_digest, v.pcr_digest);
+        assert_eq!(ok.cell_files.len(), 2);
+        let _ = std::fs::remove_dir_all(log_dir);
     }
 
     #[test]
     fn missing_tsm_is_reported() {
-        let err = tsm_quote_at(Path::new("/nonexistent/tsm"), &[1u8; 32]).unwrap_err();
+        let err = tsm_quote_at(Path::new("/nonexistent/tsm"), &[1u8; 64], &[1u8; 64]).unwrap_err();
         assert!(err.to_string().contains("CELL_ATTESTATION=tsm"));
     }
 }

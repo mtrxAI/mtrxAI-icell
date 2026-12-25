@@ -16,7 +16,9 @@ use hyper::{header, Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use mtrxai_icell_api::{CellInfo, ADMIN_API_PREFIX, INFO_PATH, SEALED_PATH};
+use mtrxai_icell_api::{
+    AttestChallenge, CellInfo, ADMIN_API_PREFIX, ATTEST_PATH, INFO_PATH, SEALED_PATH,
+};
 use mtrxai_sealed::{InnerRequest, ResponseHead, ResponseSealer, SealedError, SealedRequest};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -156,6 +158,16 @@ impl ProxyService {
             return self.handle_sealed(req).await;
         }
 
+        if path == ATTEST_PATH {
+            if method != Method::POST {
+                return Ok(json_error(StatusCode::METHOD_NOT_ALLOWED, "use POST"));
+            }
+            if !self.inference_authorized(&req) {
+                return Ok(unauthorized());
+            }
+            return self.handle_attest(req).await;
+        }
+
         if let Some(id) = path.strip_prefix(USAGE_PATH_PREFIX) {
             if method != Method::GET {
                 return Ok(json_error(StatusCode::METHOD_NOT_ALLOWED, "use GET"));
@@ -283,6 +295,49 @@ impl ProxyService {
 
     /// Sealed request: decrypt inside the cell, run it against the engine, and stream back
     /// frames only the consumer can open. The hosting peer sees ciphertext, sizes and timing.
+    /// Fresh evidence for a consumer nonce. The consumer, not the cell, decides whether the
+    /// evidence is acceptable: a tampered cell could lie here, but not with a valid quote.
+    async fn handle_attest(&self, req: Request<Incoming>) -> Result<Response<Body>> {
+        const MAX_CHALLENGE_BYTES: usize = 4096;
+        let body = match Limited::new(req.into_body(), MAX_CHALLENGE_BYTES)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => {
+                return Ok(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "challenge too large",
+                ))
+            }
+        };
+        let Some((nonce, key_id)) = parse_challenge(&body) else {
+            return Ok(json_error(
+                StatusCode::BAD_REQUEST,
+                "challenge needs a 32-byte hex nonce",
+            ));
+        };
+        match self
+            .sealed
+            .challenge(&self.config, nonce, key_id.as_deref())
+            .await
+        {
+            Ok(Some(resp)) => Ok(json_ok(serde_json::to_vec(&resp)?)),
+            Ok(None) if key_id.is_some() => Ok(json_error(StatusCode::CONFLICT, "unknown_key")),
+            Ok(None) => Ok(json_error(
+                StatusCode::NOT_FOUND,
+                "this cell has no hardware evidence (CELL_ATTESTATION=none)",
+            )),
+            Err(err) => {
+                warn!(error = %err, "attestation challenge failed");
+                Ok(json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "attestation unavailable",
+                ))
+            }
+        }
+    }
+
     async fn handle_sealed(&self, req: Request<Incoming>) -> Result<Response<Body>> {
         if exceeds_content_length(&req, self.config.max_body_bytes) {
             return Ok(json_error(
@@ -507,6 +562,19 @@ fn tokio_stream_from(
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
 }
 
+fn parse_challenge(body: &[u8]) -> Option<([u8; 32], Option<String>)> {
+    let challenge: AttestChallenge = serde_json::from_slice(body).ok()?;
+    let hex = challenge.nonce.trim();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut nonce = [0u8; 32];
+    for (i, byte) in nonce.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some((nonce, challenge.key_id))
+}
+
 fn exceeds_content_length<B>(req: &Request<B>, max: usize) -> bool {
     req.headers()
         .get(header::CONTENT_LENGTH)
@@ -567,6 +635,17 @@ fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn challenge_nonce_must_be_32_hex_bytes() {
+        let ok = format!(r#"{{"nonce":"{}","key_id":"abcd"}}"#, "0f".repeat(32));
+        let (nonce, key) = parse_challenge(ok.as_bytes()).unwrap();
+        assert_eq!(nonce, [0x0f; 32]);
+        assert_eq!(key.as_deref(), Some("abcd"));
+        assert!(parse_challenge(br#"{"nonce":"00"}"#).is_none());
+        let bad = format!(r#"{{"nonce":"{}"}}"#, "zz".repeat(32));
+        assert!(parse_challenge(bad.as_bytes()).is_none());
+    }
 
     #[test]
     fn allowlist_admits_inference_routes_only() {

@@ -46,6 +46,8 @@ async fn main() -> Result<()> {
     tls::init_crypto_provider()?;
 
     let config = Config::from_env()?;
+    // TPM device and IMA log are root-only: open them before privileges are dropped.
+    attest::open_handles(&config);
     privilege::prepare_models_volume(&config.models_dir)?;
     privilege::harden_self()?;
     let guard_mode = guard::GuardMode::from_env()?;
@@ -92,7 +94,11 @@ async fn main() -> Result<()> {
     )?);
 
     let sealed = sealed::SealedKeys::new(&config).await?;
-    guard::spawn(guard_mode, std::sync::Arc::clone(&sealed));
+    guard::spawn(
+        guard_mode,
+        std::sync::Arc::clone(&sealed),
+        config.llama_server_bin.clone(),
+    );
     let proxy = Arc::new(ProxyService::new(
         config.clone(),
         Arc::clone(&engine),
