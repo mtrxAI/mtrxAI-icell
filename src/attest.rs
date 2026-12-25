@@ -120,15 +120,36 @@ fn tpm_challenge_with(
     ima_log: Option<&str>,
 ) -> Result<CellAttestation> {
     let path = ima_log.map(str::to_string);
-    let evidence = mtrxai_tpm::challenge::produce(
-        tpm,
-        pcrs,
-        report_data,
-        nonce,
-        || read_ima_log(path.as_deref().unwrap_or_default()),
-        ima_log.is_some(),
-    )
-    .context("TPM challenge quote")?;
+    // Peers report evidence that fails verification to the lobby, which can block this host
+    // for the whole network: never hand out evidence that does not verify, even when a race
+    // (a PCR or the IMA log changing while the quote is taken) or a bug produced it. Checks
+    // only that the evidence is consistent; whether its content is acceptable is the
+    // verifier's decision.
+    let consistent = mtrxai_tpm::challenge::ChallengePolicy {
+        require_ima: ima_log.is_some(),
+        rules: Vec::new(),
+        denied_names: Vec::new(),
+    };
+    let mut attempt = 0;
+    let evidence = loop {
+        attempt += 1;
+        let evidence = mtrxai_tpm::challenge::produce(
+            &mut *tpm,
+            pcrs,
+            report_data,
+            nonce,
+            || read_ima_log(path.as_deref().unwrap_or_default()),
+            ima_log.is_some(),
+        )
+        .context("TPM challenge quote")?;
+        match mtrxai_tpm::challenge::verify_challenge(&evidence, report_data, nonce, &consistent) {
+            Ok(_) => break evidence,
+            Err(e) if attempt < 3 => {
+                eprintln!("⚠️ attestation evidence did not verify ({e}); taking it again");
+            }
+            Err(e) => anyhow::bail!("attestation evidence does not verify: {e}"),
+        }
+    };
     Ok(CellAttestation {
         provider: mtrxai_tpm::PROVIDER.to_string(),
         evidence: encode_b64(&serde_json::to_vec(&evidence)?),
