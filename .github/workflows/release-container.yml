@@ -134,6 +134,48 @@ jobs:
           LLAMA_IMAGE="${{ matrix.llama_image }}" scripts/build-icell-docker.sh "${LOCAL_TAG}"
           echo "LOCAL_ICELL_IMAGE=${LOCAL_TAG}" >> "$GITHUB_ENV"
 
+      - name: Measure cell executables
+        working-directory: mtrxAI-icell
+        run: |
+          set -euo pipefail
+          # The SHA-256 IMA measures on the host when the cell runs: peers and the lobby accept
+          # only cells whose executables are listed for an official release.
+          cid="$(docker create "${LOCAL_ICELL_IMAGE}")"
+          trap 'docker rm -f "${cid}" >/dev/null' EXIT
+          mkdir -p release/cell
+          docker cp -L "${cid}:/usr/local/bin/mtrxai-icell" release/cell/mtrxai-icell
+          docker cp -L "${cid}:/app/llama-server" release/cell/llama-server
+          ICELL_SHA="$(sha256sum release/cell/mtrxai-icell | cut -d' ' -f1)"
+          LLAMA_SHA="$(sha256sum release/cell/llama-server | cut -d' ' -f1)"
+          python3 - "${ICELL_SHA}" "${LLAMA_SHA}" > release/cell/cell_build.json <<'PY'
+          import json, os, sys
+          variant, arch = os.environ["VARIANT"], os.environ["ARCH"]
+          tag = f'{os.environ["MTRXAI_VERSION"]}-cuda' if variant == "cuda" else f'{os.environ["MTRXAI_VERSION"]}-{arch}'
+          print(json.dumps({
+              "version": os.environ["MTRXAI_VERSION"],
+              "variant": variant,
+              "arch": arch,
+              "git_sha": os.environ["GITHUB_SHA"],
+              "image": f'{os.environ["MTRXAI_DOCKER_ICELL_IMAGE"]}:{tag}',
+              "files": [
+                  {"component": "mtrxai-icell", "sha256": sys.argv[1]},
+                  {"component": "llama-server", "sha256": sys.argv[2]},
+              ],
+          }, indent=2))
+          PY
+          rm release/cell/mtrxai-icell release/cell/llama-server
+          cat release/cell/cell_build.json
+        env:
+          VARIANT: ${{ matrix.variant }}
+          ARCH: ${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cell-build-${{ matrix.variant }}-linux-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 30
+          path: mtrxAI-icell/release/cell/cell_build.json
+
       - name: Save Docker image tarball
         run: docker save "${LOCAL_ICELL_IMAGE}" | gzip > "release/docker/mtrx-icell-image-${{ matrix.variant }}-${{ matrix.arch }}.tar.gz"
         working-directory: mtrxAI-icell
@@ -215,6 +257,43 @@ jobs:
             "${SRC}:${MTRXAI_VERSION}-amd64" \
             "${SRC}:${MTRXAI_VERSION}-arm64"
           echo "Published multi-arch ${SRC}:${MTRXAI_VERSION} and :latest"
+
+  publish-cell-builds:
+    name: Register official cell builds
+    needs:
+      - resolve-version
+      - docker
+      - docker-manifest
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.docker.result == 'success' &&
+      (
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+        (github.event_name == 'workflow_dispatch' && inputs.push_docker)
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch infra cell build publish
+        env:
+          GH_TOKEN: ${{ secrets.MTRXAI_INFRA_DISPATCH_TOKEN }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "::error::MTRXAI_INFRA_DISPATCH_TOKEN not set: the images were pushed, but peers will refuse them as not official until the cell builds are registered (run infra 'Publish official icell builds' with run id ${GITHUB_RUN_ID})." >&2
+            exit 1
+          fi
+          INFRA_REF="version/${VERSION}"
+          if ! gh api "repos/${{ github.repository_owner }}/mtrxAI-infra/branches/${INFRA_REF}" >/dev/null 2>&1; then
+            INFRA_REF=main
+          fi
+          gh api --method POST \
+            "repos/${{ github.repository_owner }}/mtrxAI-infra/actions/workflows/publish-cell-builds.yml/dispatches" \
+            -f "ref=${INFRA_REF}" \
+            -f "inputs[icell_workflow_run_id]=${GITHUB_RUN_ID}" \
+            -f "inputs[icell_repo]=${{ github.repository }}"
+          echo "Dispatched cell build publish to mtrxAI-infra ref=${INFRA_REF} run_id=${GITHUB_RUN_ID}"
 
   release-summary:
     name: Release summary
