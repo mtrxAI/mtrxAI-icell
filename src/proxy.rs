@@ -20,6 +20,7 @@ use mtrxai_icell_api::{
     AttestChallenge, CellInfo, ADMIN_API_PREFIX, ATTEST_PATH, INFO_PATH, SEALED_PATH,
 };
 use mtrxai_sealed::{InnerRequest, ResponseHead, ResponseSealer, SealedError, SealedRequest};
+use mtrxai_tpm::enroll::{ActivatedCredential, CELL_ACTIVATE_PATH, CELL_IDENTITY_PATH};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
@@ -168,6 +169,16 @@ impl ProxyService {
             return self.handle_attest(req).await;
         }
 
+        if path == CELL_IDENTITY_PATH || path == CELL_ACTIVATE_PATH {
+            if method != Method::POST {
+                return Ok(json_error(StatusCode::METHOD_NOT_ALLOWED, "use POST"));
+            }
+            if !self.inference_authorized(&req) {
+                return Ok(unauthorized());
+            }
+            return self.handle_tpm(path == CELL_ACTIVATE_PATH, req).await;
+        }
+
         if let Some(id) = path.strip_prefix(USAGE_PATH_PREFIX) {
             if method != Method::GET {
                 return Ok(json_error(StatusCode::METHOD_NOT_ALLOWED, "use GET"));
@@ -291,6 +302,54 @@ impl ProxyService {
             parts,
             body.map_err(BoxError::from).boxed(),
         ))
+    }
+
+    /// Proof for the lobby that this host's TPM is genuine (`mtrxai_tpm::enroll`).
+    async fn handle_tpm(&self, activate: bool, req: Request<Incoming>) -> Result<Response<Body>> {
+        const MAX_CREDENTIAL_BYTES: usize = 8192;
+        let body = match Limited::new(req.into_body(), MAX_CREDENTIAL_BYTES)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => {
+                return Ok(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "credential too large",
+                ))
+            }
+        };
+        let answer = if activate {
+            let Ok(credential) = serde_json::from_slice::<mtrxai_tpm::ek::Credential>(&body) else {
+                return Ok(json_error(StatusCode::BAD_REQUEST, "malformed credential"));
+            };
+            self.sealed
+                .with_tpm(&self.config, move |device| {
+                    let secret = crate::attest::tpm_activate(device, &credential)?;
+                    Ok(serde_json::to_vec(&ActivatedCredential { secret })?)
+                })
+                .await
+        } else {
+            self.sealed
+                .with_tpm(&self.config, |device| {
+                    Ok(serde_json::to_vec(&crate::attest::tpm_identity(device)?)?)
+                })
+                .await
+        };
+        match answer {
+            Ok(Some(json)) => Ok(json_ok(json)),
+            Ok(None) => Ok(json_error(
+                StatusCode::NOT_FOUND,
+                "this cell uses no TPM (CELL_ATTESTATION)",
+            )),
+            Err(err) => {
+                warn!(error = %format!("{err:#}"), "TPM request failed");
+                Ok(json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the TPM did not answer",
+                ))
+            }
+        }
     }
 
     /// Sealed request: decrypt inside the cell, run it against the engine, and stream back

@@ -54,7 +54,11 @@ On detection it wipes the sealed keys and exits; the engine dies with it. At boo
 
 ## Host-state evidence (`CELL_ATTESTATION=tpm`)
 
-The cell asks the host TPM for a quote over measured-boot PCRs (default 0–7) with `extraData = SHA-256(report_data(E2EE key))`, using a deterministic attestation key under the endorsement hierarchy. Consumers verify it (`mtrxAI-common/mtrxai-tpm`) and **pin** the TPM key fingerprint and PCR digest on first contact; if either changes later (different machine, firmware, bootloader, Secure Boot state) they refuse to send prompts. A lobby-backed verifier (EK credential activation and published PCR values) will remove the trust-on-first-use gap.
+The cell asks the host TPM for a quote over measured-boot PCRs (default 0–7) with `extraData = SHA-256(report_data(E2EE key))`, using a deterministic attestation key under the endorsement hierarchy. Consumers verify it (`mtrxAI-common/mtrxai-tpm`) and **pin** the TPM key fingerprint and PCR digest on first contact; if either changes later (different machine, firmware, bootloader, Secure Boot state) they refuse to send prompts. The first contact is still trust on first use for the boot state: there are no published PCR values.
+
+**Genuine TPMs.** A software TPM signs quotes too, so the lobby keeps a list of proven ones. The peer reads the TPM's endorsement certificate from the cell (`POST /mtrxai/v1/tpm/identity`), the lobby follows it to a manufacturer's root and encrypts a secret to that TPM, naming the attestation key, and the cell returns the secret (`POST /mtrxai/v1/tpm/activate`). Only the TPM that holds both keys can do that. Consumers that require attestation refuse quotes by any other key. The endpoints decrypt nothing but such credentials.
+
+This proves the hardware, not what its owner booted: whoever controls the boot can start a system that reports false measurements to a genuine TPM.
 
 A TPM quote proves *which machine, in which boot state*; it does not prove that icell generated the key, because any root process can ask the TPM for a quote. Only a confidential VM (`tsm`) isolates memory from the host.
 

@@ -157,6 +157,22 @@ fn tpm_challenge_with(
     })
 }
 
+/// The TPM's attestation key and endorsement certificate, to register it as genuine.
+pub fn tpm_identity(device: &str) -> Result<mtrxai_tpm::ek::TpmIdentity> {
+    with_tpm(device, |tpm| {
+        mtrxai_tpm::ek::identity(tpm).context("TPM identity")
+    })
+}
+
+/// Decrypt a credential made for this TPM. Returns the secret, hex.
+pub fn tpm_activate(device: &str, credential: &mtrxai_tpm::ek::Credential) -> Result<String> {
+    with_tpm(device, |tpm| {
+        let secret =
+            mtrxai_tpm::ek::activate(tpm, credential).context("TPM credential activation")?;
+        Ok(secret.iter().map(|b| format!("{b:02x}")).collect())
+    })
+}
+
 const TSM_REPORT_DIR: &str = "/sys/kernel/config/tsm/report";
 
 pub fn tsm_quote(public_key: &[u8; 32]) -> Result<CellAttestation> {

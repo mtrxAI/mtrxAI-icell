@@ -22,6 +22,7 @@ Since 0.5.0 there is one image, `mtrxai/mtrx-icell`, with llama.cpp as the only 
 | `GET /mtrxai/v1/info` | none | engine, version, sealed-E2EE public key (`e2ee`), optional TEE evidence (`attestation`) |
 | `POST /mtrxai/v1/sealed` | `CELL_INFERENCE_TOKEN` if set | sealed request (`mtrxai-sealed-v1`), sealed streaming response; optional `X-Mtrxai-Request-Id` |
 | `POST /mtrxai/v1/attest` | `CELL_INFERENCE_TOKEN` if set | fresh evidence for a consumer nonce: TPM quote over boot PCRs + IMA PCR 10 and the IMA log (or a TEE report); consumers decide if the cell is trusted |
+| `POST /mtrxai/v1/tpm/identity`, `/mtrxai/v1/tpm/activate` | `CELL_INFERENCE_TOKEN` if set | with `CELL_ATTESTATION=tpm`: the TPM's certificate, and the answer to a challenge only that TPM can decrypt. The peer uses them to register the TPM as genuine at the lobby |
 | `GET /mtrxai/v1/sealed/usage/{id}` | `CELL_INFERENCE_TOKEN` if set | token counts of a sealed request (read once), for the peer's accounting |
 | `/mtrxai/v1/models/{pull,load,unload,delete}` | `CELL_ADMIN_TOKEN` (required) | model management |
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/messages`, `/v1/responses`, `/tokenize`, … | `CELL_INFERENCE_TOKEN` if set | plaintext OpenAI-compatible routes; disable with `ALLOW_PLAINTEXT_INFERENCE=false` |
