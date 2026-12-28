@@ -206,8 +206,18 @@ pub fn collect_model_ids(models_dir: &str, router_states: &HashMap<String, Strin
         }
     }
     for id in router_states.keys() {
+        // A dedicated llama-server (vision models) names its model by full path: that is the
+        // file already found above.
+        let id = if Path::new(id).is_absolute() {
+            Path::new(id)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(id)
+        } else {
+            id
+        };
         if id.to_ascii_lowercase().ends_with(".gguf") && !crate::models::mmproj::is_mmproj(id) {
-            ids.insert(id.clone());
+            ids.insert(id.to_string());
         }
     }
     let mut sorted: Vec<_> = ids.into_iter().collect();
@@ -278,6 +288,34 @@ mod tests {
         );
         assert_eq!(data[0]["vision"], true);
         assert!(data[1].get("vision").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_loaded_by_full_path_is_listed_once() {
+        let dir = std::env::temp_dir().join(format!("icell-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gemma.gguf"), b"x").unwrap();
+        std::fs::write(dir.join("other.gguf"), b"x").unwrap();
+        let loaded = dir.join("gemma.gguf").display().to_string();
+        let payload = serde_json::json!({ "data": [{ "id": loaded }] });
+        let v = build_v1_models_payload(
+            &dir.display().to_string(),
+            Some(&loaded),
+            &parse_router_model_states(&payload),
+        );
+        let models: Vec<(&str, bool)> = v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["id"].as_str().unwrap(),
+                    m["_status"]["loaded"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(models, vec![("gemma.gguf", true), ("other.gguf", false)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
