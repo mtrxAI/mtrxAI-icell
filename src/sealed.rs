@@ -180,6 +180,23 @@ impl SealedKeys {
         }))
     }
 
+    /// Run `f` on the TPM, queued behind the quotes. `None` when the cell uses no TPM.
+    pub async fn with_tpm<T: Send + 'static>(
+        &self,
+        config: &Config,
+        f: impl FnOnce(&str) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<Option<T>> {
+        if config.attestation != AttestationMode::Tpm {
+            return Ok(None);
+        }
+        let _one_at_a_time = self.quote_lock.lock().await;
+        let device = config.tpm_device.clone();
+        tokio::task::spawn_blocking(move || f(&device))
+            .await
+            .map_err(|e| anyhow::anyhow!("TPM task: {e}"))?
+            .map(Some)
+    }
+
     /// Key pair matching an envelope's key id (current or previous).
     pub fn key_for(&self, sealed: &SealedRequest) -> Option<Arc<CellKeyPair>> {
         let state = self.state.load();
