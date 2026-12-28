@@ -56,6 +56,13 @@ jobs:
       - name: Install software TPM (icell TPM evidence test)
         run: sudo apt-get update -q && sudo apt-get install -y -q swtpm
 
+      # The release syncs the version before a `cargo build --locked` in Docker.
+      - name: Release version sync keeps Cargo.lock valid
+        run: |
+          python3 scripts/sync_release_version.py sync 999.0.0
+          cargo metadata --locked --format-version 1 > /dev/null
+          git checkout -- release.toml Cargo.toml Cargo.lock
+
       - name: fmt
         run: cargo fmt --check
 

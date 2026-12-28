@@ -13,6 +13,7 @@ RELEASE_TOML = ROOT / "release.toml"
 CARGO_MANIFESTS = [
     ROOT / "Cargo.toml",
 ]
+CARGO_LOCK = ROOT / "Cargo.lock"
 
 
 def _read_text(path: Path) -> str:
@@ -37,10 +38,10 @@ def read_release_config() -> dict[str, str]:
     }
 
 
-def _require_match(pattern: str, text: str, label: str) -> str:
+def _require_match(pattern: str, text: str, label: str, source: str = "release.toml") -> str:
     match = re.search(pattern, text, re.MULTILINE)
     if not match:
-        raise SystemExit(f"release.toml: missing {label}")
+        raise SystemExit(f"{source}: missing {label}")
     return match.group(1)
 
 
@@ -71,6 +72,24 @@ def _sync_cargo(path: Path, version: str) -> None:
     _write_text(path, text)
 
 
+def _sync_cargo_lock(manifest: Path, version: str) -> None:
+    """Update this package's own entry in Cargo.lock.
+
+    The Docker build runs `cargo build --locked`, which fails if the lock file
+    still carries the previous package version.
+    """
+    name = _require_match(r'^name\s*=\s*"([^"]+)"', _read_text(manifest), "name", manifest.name)
+    text, count = re.subn(
+        rf'(^\[\[package\]\]\nname = "{re.escape(name)}"\nversion = )"[^"]*"',
+        rf'\g<1>"{version}"',
+        _read_text(CARGO_LOCK),
+        flags=re.MULTILINE,
+    )
+    if count != 1:
+        raise SystemExit(f"Cargo.lock: expected one entry for {name}, found {count}")
+    _write_text(CARGO_LOCK, text)
+
+
 def sync_all(version: str | None = None) -> str:
     if version is not None:
         set_release_version(version)
@@ -80,6 +99,7 @@ def sync_all(version: str | None = None) -> str:
         if not manifest.is_file():
             raise SystemExit(f"missing manifest: {manifest}")
         _sync_cargo(manifest, version)
+        _sync_cargo_lock(manifest, version)
     return version
 
 
