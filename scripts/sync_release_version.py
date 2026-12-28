@@ -29,12 +29,10 @@ def read_release_config() -> dict[str, str]:
     version = _require_match(r'^version\s*=\s*"([^"]+)"', text, "version")
     registry = _require_match(r'^registry\s*=\s*"([^"]+)"', text, "docker.registry")
     icell_image = _require_match(r'^icell_image\s*=\s*"([^"]+)"', text, "docker.icell_image")
-    legacy = re.search(r'^legacy_icell_image\s*=\s*"([^"]+)"', text, re.MULTILINE)
     return {
         "version": version,
         "docker_registry": registry.rstrip("/"),
         "docker_icell_image": icell_image,
-        "docker_legacy_icell_image": legacy.group(1) if legacy else "",
     }
 
 
@@ -108,11 +106,9 @@ def print_env() -> None:
     registry = cfg["docker_registry"]
     version = cfg["version"]
     icell = cfg["docker_icell_image"]
-    legacy = cfg["docker_legacy_icell_image"]
     print(f"MTRXAI_VERSION={version}")
     print(f"MTRXAI_DOCKER_REGISTRY={registry}")
     print(f"MTRXAI_DOCKER_ICELL_IMAGE={registry}/{icell}")
-    print(f"MTRXAI_DOCKER_LEGACY_ICELL_IMAGE={registry}/{legacy}" if legacy else "MTRXAI_DOCKER_LEGACY_ICELL_IMAGE=")
 
 
 def main() -> None:

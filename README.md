@@ -6,7 +6,7 @@ Sealed LLM runtime (`mtrxai-icell`): a small Rust supervisor that runs **llama.c
 
 ## Single distribution
 
-Since 0.5.0 there is one image, `mtrxai/mtrx-icell`, with llama.cpp as the only engine. The Ollama image (`mtrxai/mtrx-icell-ollama`) is discontinued; `mtrxai/mtrx-icell-llamacpp` is still pushed as an alias of the new image during the transition.
+Since 0.5.0 there is one image, `mtrxai/mtrx-icell`, with llama.cpp as the only engine. The Ollama image (`mtrxai/mtrx-icell-ollama`) and the old `mtrxai/mtrx-icell-llamacpp` name are discontinued and no longer published.
 
 ### Migrating from the Ollama image
 
@@ -67,4 +67,4 @@ See `docker/` for compose (`CELL_ADMIN_TOKEN` is required) and `docker/smoke-tes
 
 ## Release (GitHub Actions)
 
-Tag `vX.Y.Z` or run **Release Container** (`workflow_dispatch`) to build the multi-arch CPU image `mtrxai/mtrx-icell:<version>` (plus the `mtrxai/mtrx-icell-llamacpp` alias) and the NVIDIA GPU image `mtrxai/mtrx-icell:<version>-cuda` (amd64). Requires repo secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. Version comes from the tag, the workflow input, or [`release.toml`](release.toml). CI checks out `mtrxAI-common` at `MTRXAI_COMMON_REF` if set, else the same-named branch, else the PR base branch, else `main`.
+Tag `vX.Y.Z` or run **Release Container** (`workflow_dispatch`) to build the multi-arch CPU image `mtrxai/mtrx-icell:<version>` and the NVIDIA GPU image `mtrxai/mtrx-icell:<version>-cuda` (amd64). Requires repo secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. Version comes from the tag, the workflow input, or [`release.toml`](release.toml). CI checks out `mtrxAI-common` at `MTRXAI_COMMON_REF` if set, else the same-named branch, else the PR base branch, else `main`.
