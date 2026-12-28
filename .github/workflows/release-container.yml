@@ -8,7 +8,7 @@ on:
         required: false
         type: string
       push_docker:
-        description: Push image to Docker Hub (mtrxai/mtrx-icell, alias mtrxai/mtrx-icell-llamacpp)
+        description: Push image to Docker Hub (mtrxai/mtrx-icell)
         type: boolean
         default: true
 
@@ -29,7 +29,6 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       icell_image: ${{ steps.meta.outputs.icell_image }}
-      legacy_icell_image: ${{ steps.meta.outputs.legacy_icell_image }}
     steps:
       - name: Checkout icell
         uses: actions/checkout@v4
@@ -54,10 +53,9 @@ jobs:
           {
             echo "version=${MTRXAI_VERSION}"
             echo "icell_image=${MTRXAI_DOCKER_ICELL_IMAGE}"
-            echo "legacy_icell_image=${MTRXAI_DOCKER_LEGACY_ICELL_IMAGE}"
           } >> "${GITHUB_OUTPUT}"
           echo "Release version: ${MTRXAI_VERSION}"
-          echo "Image: ${MTRXAI_DOCKER_ICELL_IMAGE} (alias: ${MTRXAI_DOCKER_LEGACY_ICELL_IMAGE:-none})"
+          echo "Image: ${MTRXAI_DOCKER_ICELL_IMAGE}"
 
   docker:
     name: Docker ${{ matrix.variant }} linux/${{ matrix.arch }}
@@ -86,7 +84,6 @@ jobs:
     env:
       MTRXAI_VERSION: ${{ needs.resolve-version.outputs.version }}
       MTRXAI_DOCKER_ICELL_IMAGE: ${{ needs.resolve-version.outputs.icell_image }}
-      MTRXAI_DOCKER_LEGACY_ICELL_IMAGE: ${{ needs.resolve-version.outputs.legacy_icell_image }}
     steps:
       - name: Checkout icell
         uses: actions/checkout@v4
@@ -234,7 +231,6 @@ jobs:
     env:
       MTRXAI_VERSION: ${{ needs.resolve-version.outputs.version }}
       MTRXAI_DOCKER_ICELL_IMAGE: ${{ needs.resolve-version.outputs.icell_image }}
-      MTRXAI_DOCKER_LEGACY_ICELL_IMAGE: ${{ needs.resolve-version.outputs.legacy_icell_image }}
     steps:
       - name: Create and push manifest lists
         env:
@@ -249,10 +245,6 @@ jobs:
           echo "${DOCKERHUB_TOKEN}" | docker login -u "${DOCKERHUB_USERNAME}" --password-stdin
           SRC="${MTRXAI_DOCKER_ICELL_IMAGE}"
           TAGS=(-t "${SRC}:${MTRXAI_VERSION}" -t "${SRC}:latest")
-          # Transitional alias so existing deployments of the llama.cpp image keep updating.
-          if [[ -n "${MTRXAI_DOCKER_LEGACY_ICELL_IMAGE}" ]]; then
-            TAGS+=(-t "${MTRXAI_DOCKER_LEGACY_ICELL_IMAGE}:${MTRXAI_VERSION}" -t "${MTRXAI_DOCKER_LEGACY_ICELL_IMAGE}:latest")
-          fi
           docker buildx imagetools create "${TAGS[@]}" \
             "${SRC}:${MTRXAI_VERSION}-amd64" \
             "${SRC}:${MTRXAI_VERSION}-arm64"
@@ -308,7 +300,6 @@ jobs:
         env:
           VERSION: ${{ needs.resolve-version.outputs.version }}
           ICELL_IMAGE: ${{ needs.resolve-version.outputs.icell_image }}
-          LEGACY_IMAGE: ${{ needs.resolve-version.outputs.legacy_icell_image }}
         run: |
           {
             echo "## mtrxAI icell container release v${VERSION}"
@@ -319,11 +310,8 @@ jobs:
             echo "- \`${ICELL_IMAGE}:${VERSION}-amd64\` / \`${ICELL_IMAGE}:${VERSION}-arm64\`"
             echo "- \`${ICELL_IMAGE}:latest\`"
             echo "- \`${ICELL_IMAGE}:${VERSION}-cuda\` / \`${ICELL_IMAGE}:cuda\` (NVIDIA GPU, amd64)"
-            if [[ -n "${LEGACY_IMAGE}" ]]; then
-              echo "- alias: \`${LEGACY_IMAGE}:${VERSION}\` (deprecated name)"
-            fi
             echo ""
-            echo "The Ollama image (mtrx-icell-ollama) is no longer published."
+            echo "The mtrx-icell-ollama and mtrx-icell-llamacpp images are no longer published."
             echo ""
             echo "### Pull"
             echo "\`\`\`bash"

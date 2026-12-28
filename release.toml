@@ -5,5 +5,3 @@ version = "0.7.0"
 registry = "docker.io/mtrxai"
 # Single distribution (llama.cpp engine).
 icell_image = "mtrx-icell"
-# Legacy name, pushed as an alias of icell_image during the transition. Remove after 0.6.0.
-legacy_icell_image = "mtrx-icell-llamacpp"
