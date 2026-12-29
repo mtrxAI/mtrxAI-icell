@@ -42,7 +42,7 @@ Everything else on llama-server (`/slots`, `POST /props`, `/metrics`, `/lora-ada
 | `CELL_TPM_DEVICE` / `CELL_TPM_PCRS` | `/dev/tpmrm0` / `0-7` | TPM device and SHA-256 PCRs for `CELL_ATTESTATION=tpm` |
 | `CELL_IMA_LOG` | `/sys/kernel/security/ima/binary_runtime_measurements_sha256` | IMA log sent with `POST /mtrxai/v1/attest` challenges (`off` disables; set explicitly to fail when it is missing) |
 | `CELL_GUARD` | `enforce` | intrusion guard: `enforce` wipes the key and stops on a debugger, `docker exec`/`nsenter` or `LD_PRELOAD`; `log`; `off` |
-| `LLAMA_EXTRA_ARGS` | empty | **performance flags only** (GPU layers, ctx, threads, batch, flash-attn, KV types, …) |
+| `LLAMA_EXTRA_ARGS` | empty | **performance flags only** (GPU layers, ctx, threads, batch, flash-attn, KV types, `--cache-ram`, …). llama.cpp's prompt cache is limited to a quarter of the container's memory (8 GiB at most) unless `--cache-ram` is set here |
 | `MAX_BODY_BYTES` | 32 MiB | request body cap |
 | `MAX_CONNECTIONS` | 256 | concurrent TLS connections |
 | `MODEL_MAX_BYTES` | 80 GiB | HF pull size cap (checked before download) |

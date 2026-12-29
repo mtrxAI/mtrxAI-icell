@@ -22,6 +22,7 @@ use mtrxai_icell_api::{
 use mtrxai_sealed::{InnerRequest, ResponseHead, ResponseSealer, SealedError, SealedRequest};
 use mtrxai_tpm::enroll::{ActivatedCredential, CELL_ACTIVATE_PATH, CELL_IDENTITY_PATH};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
@@ -83,6 +84,8 @@ const ALLOWED_POST: &[&str] = &[
 ];
 const ALLOWED_GET: &[&str] = &["/health", "/v1/health", "/v1/models", "/models", "/props"];
 
+const ENGINE_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+
 pub fn inference_route_allowed(method: &Method, path: &str) -> bool {
     match *method {
         Method::POST => ALLOWED_POST.contains(&path),
@@ -110,8 +113,11 @@ impl ProxyService {
     ) -> Result<Self> {
         let upstream_base = config.upstream_base();
         let models = ModelsService::new(config.clone(), engine.clone());
-        let client: Client<HttpConnector, Body> =
-            Client::builder(TokioExecutor::new()).build_http();
+        let client: Client<HttpConnector, Body> = Client::builder(TokioExecutor::new())
+            // llama-server closes an idle connection after 5 s: never send a request on
+            // one that it is about to close.
+            .pool_idle_timeout(ENGINE_IDLE_TIMEOUT)
+            .build_http();
         let mut engine_auth = HeaderValue::from_str(&format!("Bearer {}", config.engine_api_key))
             .context("engine key header")?;
         engine_auth.set_sensitive(true);
@@ -252,9 +258,14 @@ impl ProxyService {
     }
 
     async fn v1_models(&self) -> Result<Response<Body>> {
-        let single_model_path = match self.engine.lock().await.mode() {
-            LlamaMode::Model { path } => Some(path),
-            LlamaMode::Router => None,
+        // The lock is held while the engine starts: list the models without waiting for it, or
+        // clients would think that the cell is gone.
+        let mode = tokio::time::timeout(Duration::from_secs(1), self.engine.lock())
+            .await
+            .map(|engine| engine.mode());
+        let single_model_path = match mode {
+            Ok(LlamaMode::Model { path }) => Some(path),
+            Ok(LlamaMode::Router) | Err(_) => None,
         };
 
         let router_states = fetch_router_model_states(&self.config).await;
@@ -290,11 +301,14 @@ impl ProxyService {
         *req.uri_mut() = self.upstream_uri(&path_and_query)?;
         self.prepare_upstream_headers(req.headers_mut());
 
-        let upstream_resp = self
-            .client
-            .request(req)
-            .await
-            .context("forward request to inference engine")?;
+        let upstream_resp = match self.client.request(req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let (status, message) = engine_failure(&err);
+                return Ok(json_error(status, message));
+            }
+        };
+        log_engine_error(upstream_resp.status());
 
         let (mut parts, body) = upstream_resp.into_parts();
         strip_hop_by_hop(&mut parts.headers);
@@ -451,7 +465,10 @@ impl ProxyService {
 
         // From here on every outcome, including errors, goes back sealed.
         let upstream = match self.build_sealed_upstream(&inner) {
-            Ok(req) => self.client.request(req).await.map_err(anyhow::Error::from),
+            Ok(req) => self.client.request(req).await.map_err(|err| {
+                let (status, message) = engine_failure(&err);
+                InnerRejected(status, message).into()
+            }),
             Err(err) => Err(err),
         };
 
@@ -459,6 +476,7 @@ impl ProxyService {
         match upstream {
             Ok(resp) => {
                 let (parts, body) = resp.into_parts();
+                log_engine_error(parts.status);
                 let head = ResponseHead {
                     status: parts.status.as_u16(),
                     content_type: parts
@@ -540,6 +558,31 @@ impl ProxyService {
             builder = builder.header(header::CONTENT_TYPE, value);
         }
         Ok(builder.body(full_body(Full::new(Bytes::from(body))))?)
+    }
+}
+
+/// What to tell the caller when the engine gave no answer. Both are worth another try: the
+/// supervisor restarts a dead engine (`engine::spawn_supervisor`).
+fn engine_failure(err: &hyper_util::client::legacy::Error) -> (StatusCode, &'static str) {
+    let cause = std::error::Error::source(err).map(|e| e.to_string());
+    warn!(error = %err, cause = cause.as_deref().unwrap_or(""), "no answer from the engine");
+    if err.is_connect() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the inference engine is restarting; try again in a few seconds",
+        )
+    } else {
+        (
+            StatusCode::BAD_GATEWAY,
+            "the inference engine stopped while answering, it may be out of memory; try again",
+        )
+    }
+}
+
+/// Status only: the engine's message can quote the conversation.
+fn log_engine_error(status: StatusCode) {
+    if status.is_server_error() {
+        warn!(%status, "the engine answered with an error");
     }
 }
 

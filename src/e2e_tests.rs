@@ -318,3 +318,29 @@ async fn oversized_bodies_are_rejected() {
     assert_eq!(resp.status(), 413);
     assert!(seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn dead_engine_is_a_retryable_error_not_a_500() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = test_config();
+    config.llama_port = free.local_addr().unwrap().port();
+    drop(free);
+    let engine = Arc::new(tokio::sync::Mutex::new(EngineHandle::new(config.clone())));
+    let sealed = SealedKeys::new(&config).await.unwrap();
+    let proxy = ProxyService::new(config, engine, sealed).unwrap();
+    let proxy = Arc::new(proxy);
+    let addr = serve(move |req| {
+        let proxy = Arc::clone(&proxy);
+        async move { proxy.handle(req).await.unwrap() }
+    })
+    .await;
+    let resp = client()
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    assert!(resp.text().await.unwrap().contains("restarting"));
+}
