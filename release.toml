@@ -1,5 +1,5 @@
 # Canonical release version for the inference cell container.
-version = "0.7.0"
+version = "0.7.1"
 
 [docker]
 registry = "docker.io/mtrxai"
