@@ -61,8 +61,17 @@ pub fn preflight(mode: GuardMode) -> Result<()> {
     Ok(())
 }
 
+/// Binaries are re-hashed every this many checks (~10 s): hashing is the costly part.
+const INTEGRITY_EVERY: u32 = 20;
+
 /// Start the watchdog. Runs until intrusion (enforce: wipe + exit) or forever.
-pub fn spawn(mode: GuardMode, keys: Arc<SealedKeys>) {
+///
+/// Besides intrusions it watches the cell's own integrity: the icell and engine binaries on
+/// disk must keep the hash they had at startup, the running icell binary must not be
+/// unlinked, and the security posture (NoNewPrivs, seccomp, capabilities, read-only root)
+/// must not loosen. This is a tripwire for a host tampering with a running cell; the
+/// authoritative verdict is the consumer's check of fresh TPM/IMA evidence.
+pub fn spawn(mode: GuardMode, keys: Arc<SealedKeys>, engine_bin: String) {
     if mode == GuardMode::Off {
         warn!("CELL_GUARD=off: runtime intrusion detection disabled");
         return;
@@ -76,14 +85,35 @@ pub fn spawn(mode: GuardMode, keys: Arc<SealedKeys>) {
             "intrusion guard active"
         );
         tokio::spawn(async move {
+            let baseline = {
+                let bin = engine_bin.clone();
+                Arc::new(
+                    tokio::task::spawn_blocking(move || Integrity::capture(&bin))
+                        .await
+                        .unwrap_or_default(),
+                )
+            };
+            info!(
+                files = baseline.files.len(),
+                posture = ?baseline.posture,
+                "integrity baseline recorded"
+            );
             let mut interval = tokio::time::interval(CHECK_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut reported = HashSet::new();
+            let mut tick: u32 = 0;
             loop {
                 interval.tick().await;
-                let findings = tokio::task::spawn_blocking(move || scan(own_pid_ns))
-                    .await
-                    .unwrap_or_default();
+                tick = tick.wrapping_add(1);
+                let hash_files = tick.is_multiple_of(INTEGRITY_EVERY);
+                let base = Arc::clone(&baseline);
+                let findings = tokio::task::spawn_blocking(move || {
+                    let mut out = scan(own_pid_ns);
+                    out.extend(base.findings(hash_files));
+                    out
+                })
+                .await
+                .unwrap_or_default();
                 for finding in findings {
                     if mode == GuardMode::Enforce {
                         error!(%finding, "intrusion detected: wiping sealed keys and stopping the cell");
@@ -99,9 +129,159 @@ pub fn spawn(mode: GuardMode, keys: Arc<SealedKeys>) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = keys;
+        let _ = (keys, engine_bin);
         warn!("intrusion guard is only implemented on Linux");
     }
+}
+
+/// Security-relevant process state that may only get stricter while the cell runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Posture {
+    no_new_privs: Option<u32>,
+    seccomp: Option<u32>,
+    cap_eff: Option<u64>,
+    root_read_only: Option<bool>,
+}
+
+impl Posture {
+    fn parse(status: &str, mountinfo: &str) -> Self {
+        let mut p = Posture::default();
+        for line in status.lines() {
+            if let Some(v) = line.strip_prefix("NoNewPrivs:") {
+                p.no_new_privs = v.trim().parse().ok();
+            } else if let Some(v) = line.strip_prefix("Seccomp:") {
+                p.seccomp = v.trim().parse().ok();
+            } else if let Some(v) = line.strip_prefix("CapEff:") {
+                p.cap_eff = u64::from_str_radix(v.trim(), 16).ok();
+            }
+        }
+        // mountinfo: id parent maj:min root mountpoint options ...; the last "/" wins.
+        for line in mountinfo.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() > 5 && fields[4] == "/" {
+                p.root_read_only = Some(fields[5].split(',').any(|o| o == "ro"));
+            }
+        }
+        p
+    }
+
+    fn drift(&self, now: &Posture) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.no_new_privs == Some(1) && now.no_new_privs != Some(1) {
+            out.push("NoNewPrivs was cleared".to_string());
+        }
+        if let (Some(before), Some(after)) = (self.seccomp, now.seccomp) {
+            if after < before {
+                out.push(format!("seccomp mode dropped from {before} to {after}"));
+            }
+        }
+        if let (Some(before), Some(after)) = (self.cap_eff, now.cap_eff) {
+            if after & !before != 0 {
+                out.push(format!("gained capabilities {:#x}", after & !before));
+            }
+        }
+        if self.root_read_only == Some(true) && now.root_read_only == Some(false) {
+            out.push("root filesystem was remounted writable".to_string());
+        }
+        out
+    }
+}
+
+#[derive(Debug, Default)]
+struct Integrity {
+    /// (path, SHA-256) of the icell and engine binaries at startup.
+    files: Vec<(std::path::PathBuf, [u8; 32])>,
+    posture: Posture,
+}
+
+impl Integrity {
+    #[cfg(target_os = "linux")]
+    fn capture(engine_bin: &str) -> Self {
+        let mut files = Vec::new();
+        if let Some(exe) = self_exe_path() {
+            if let Some(h) = hash_file(&exe) {
+                files.push((exe, h));
+            }
+        }
+        if !engine_bin.is_empty() {
+            let path = std::path::PathBuf::from(engine_bin);
+            if let Some(h) = hash_file(&path) {
+                files.push((path, h));
+            }
+        }
+        Self {
+            files,
+            posture: current_posture(),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn capture(_engine_bin: &str) -> Self {
+        Self::default()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn findings(&self, hash_files: bool) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .posture
+            .drift(&current_posture())
+            .into_iter()
+            .map(|d| format!("security posture loosened: {d}"))
+            .collect();
+        if let Ok(link) = std::fs::read_link("/proc/self/exe") {
+            if link.to_string_lossy().ends_with(" (deleted)") {
+                out.push("the running icell binary was replaced or deleted on disk".into());
+            }
+        }
+        if hash_files {
+            for (path, expected) in &self.files {
+                match hash_file(path) {
+                    Some(h) if h == *expected => {}
+                    Some(_) => out.push(format!("{} changed on disk", path.display())),
+                    None => out.push(format!("{} is no longer readable", path.display())),
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn findings(&self, _hash_files: bool) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_posture() -> Posture {
+    Posture::parse(
+        &std::fs::read_to_string("/proc/self/status").unwrap_or_default(),
+        &std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn self_exe_path() -> Option<std::path::PathBuf> {
+    let link = std::fs::read_link("/proc/self/exe").ok()?;
+    let s = link.to_string_lossy();
+    Some(std::path::PathBuf::from(
+        s.strip_suffix(" (deleted)").unwrap_or(&s).to_string(),
+    ))
+}
+
+fn hash_file(path: &std::path::Path) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize().into())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -235,6 +415,43 @@ mod tests {
             tracer,
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn posture_may_only_tighten() {
+        let status = "NoNewPrivs:\t1\nSeccomp:\t2\nCapEff:\t0000000000000000\n";
+        let mounts = "21 1 0:20 / / ro,relatime - overlay overlay ro\n";
+        let base = Posture::parse(status, mounts);
+        assert_eq!(base.no_new_privs, Some(1));
+        assert_eq!(base.seccomp, Some(2));
+        assert_eq!(base.cap_eff, Some(0));
+        assert_eq!(base.root_read_only, Some(true));
+        assert!(base.drift(&base).is_empty());
+
+        let loose = Posture::parse(
+            "NoNewPrivs:\t0\nSeccomp:\t0\nCapEff:\t0000000000200000\n",
+            "21 1 0:20 / / rw,relatime - overlay overlay rw\n",
+        );
+        assert_eq!(base.drift(&loose).len(), 4);
+    }
+
+    #[test]
+    fn changed_binary_is_detected() {
+        let dir = std::env::temp_dir().join(format!("icell-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("llama-server");
+        std::fs::write(&bin, b"original").unwrap();
+        let base = Integrity {
+            files: vec![(bin.clone(), hash_file(&bin).unwrap())],
+            posture: Posture::default(),
+        };
+        assert!(base.findings(true).iter().all(|f| !f.contains("changed")));
+        std::fs::write(&bin, b"patched to log prompts").unwrap();
+        assert!(base
+            .findings(true)
+            .iter()
+            .any(|f| f.contains("changed on disk")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

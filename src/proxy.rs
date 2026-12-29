@@ -16,9 +16,13 @@ use hyper::{header, Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use mtrxai_icell_api::{CellInfo, ADMIN_API_PREFIX, INFO_PATH, SEALED_PATH};
+use mtrxai_icell_api::{
+    AttestChallenge, CellInfo, ADMIN_API_PREFIX, ATTEST_PATH, INFO_PATH, SEALED_PATH,
+};
 use mtrxai_sealed::{InnerRequest, ResponseHead, ResponseSealer, SealedError, SealedRequest};
+use mtrxai_tpm::enroll::{ActivatedCredential, CELL_ACTIVATE_PATH, CELL_IDENTITY_PATH};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
@@ -80,6 +84,8 @@ const ALLOWED_POST: &[&str] = &[
 ];
 const ALLOWED_GET: &[&str] = &["/health", "/v1/health", "/v1/models", "/models", "/props"];
 
+const ENGINE_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+
 pub fn inference_route_allowed(method: &Method, path: &str) -> bool {
     match *method {
         Method::POST => ALLOWED_POST.contains(&path),
@@ -107,8 +113,11 @@ impl ProxyService {
     ) -> Result<Self> {
         let upstream_base = config.upstream_base();
         let models = ModelsService::new(config.clone(), engine.clone());
-        let client: Client<HttpConnector, Body> =
-            Client::builder(TokioExecutor::new()).build_http();
+        let client: Client<HttpConnector, Body> = Client::builder(TokioExecutor::new())
+            // llama-server closes an idle connection after 5 s: never send a request on
+            // one that it is about to close.
+            .pool_idle_timeout(ENGINE_IDLE_TIMEOUT)
+            .build_http();
         let mut engine_auth = HeaderValue::from_str(&format!("Bearer {}", config.engine_api_key))
             .context("engine key header")?;
         engine_auth.set_sensitive(true);
@@ -154,6 +163,26 @@ impl ProxyService {
                 return Ok(unauthorized());
             }
             return self.handle_sealed(req).await;
+        }
+
+        if path == ATTEST_PATH {
+            if method != Method::POST {
+                return Ok(json_error(StatusCode::METHOD_NOT_ALLOWED, "use POST"));
+            }
+            if !self.inference_authorized(&req) {
+                return Ok(unauthorized());
+            }
+            return self.handle_attest(req).await;
+        }
+
+        if path == CELL_IDENTITY_PATH || path == CELL_ACTIVATE_PATH {
+            if method != Method::POST {
+                return Ok(json_error(StatusCode::METHOD_NOT_ALLOWED, "use POST"));
+            }
+            if !self.inference_authorized(&req) {
+                return Ok(unauthorized());
+            }
+            return self.handle_tpm(path == CELL_ACTIVATE_PATH, req).await;
         }
 
         if let Some(id) = path.strip_prefix(USAGE_PATH_PREFIX) {
@@ -229,9 +258,14 @@ impl ProxyService {
     }
 
     async fn v1_models(&self) -> Result<Response<Body>> {
-        let single_model_path = match self.engine.lock().await.mode() {
-            LlamaMode::Model { path } => Some(path),
-            LlamaMode::Router => None,
+        // The lock is held while the engine starts: list the models without waiting for it, or
+        // clients would think that the cell is gone.
+        let mode = tokio::time::timeout(Duration::from_secs(1), self.engine.lock())
+            .await
+            .map(|engine| engine.mode());
+        let single_model_path = match mode {
+            Ok(LlamaMode::Model { path }) => Some(path),
+            Ok(LlamaMode::Router) | Err(_) => None,
         };
 
         let router_states = fetch_router_model_states(&self.config).await;
@@ -267,11 +301,14 @@ impl ProxyService {
         *req.uri_mut() = self.upstream_uri(&path_and_query)?;
         self.prepare_upstream_headers(req.headers_mut());
 
-        let upstream_resp = self
-            .client
-            .request(req)
-            .await
-            .context("forward request to inference engine")?;
+        let upstream_resp = match self.client.request(req).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let (status, message) = engine_failure(&err);
+                return Ok(json_error(status, message));
+            }
+        };
+        log_engine_error(upstream_resp.status());
 
         let (mut parts, body) = upstream_resp.into_parts();
         strip_hop_by_hop(&mut parts.headers);
@@ -281,8 +318,99 @@ impl ProxyService {
         ))
     }
 
+    /// Proof for the lobby that this host's TPM is genuine (`mtrxai_tpm::enroll`).
+    async fn handle_tpm(&self, activate: bool, req: Request<Incoming>) -> Result<Response<Body>> {
+        const MAX_CREDENTIAL_BYTES: usize = 8192;
+        let body = match Limited::new(req.into_body(), MAX_CREDENTIAL_BYTES)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => {
+                return Ok(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "credential too large",
+                ))
+            }
+        };
+        let answer = if activate {
+            let Ok(credential) = serde_json::from_slice::<mtrxai_tpm::ek::Credential>(&body) else {
+                return Ok(json_error(StatusCode::BAD_REQUEST, "malformed credential"));
+            };
+            self.sealed
+                .with_tpm(&self.config, move |device| {
+                    let secret = crate::attest::tpm_activate(device, &credential)?;
+                    Ok(serde_json::to_vec(&ActivatedCredential { secret })?)
+                })
+                .await
+        } else {
+            self.sealed
+                .with_tpm(&self.config, |device| {
+                    Ok(serde_json::to_vec(&crate::attest::tpm_identity(device)?)?)
+                })
+                .await
+        };
+        match answer {
+            Ok(Some(json)) => Ok(json_ok(json)),
+            Ok(None) => Ok(json_error(
+                StatusCode::NOT_FOUND,
+                "this cell uses no TPM (CELL_ATTESTATION)",
+            )),
+            Err(err) => {
+                warn!(error = %format!("{err:#}"), "TPM request failed");
+                Ok(json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the TPM did not answer",
+                ))
+            }
+        }
+    }
+
     /// Sealed request: decrypt inside the cell, run it against the engine, and stream back
     /// frames only the consumer can open. The hosting peer sees ciphertext, sizes and timing.
+    /// Fresh evidence for a consumer nonce. The consumer, not the cell, decides whether the
+    /// evidence is acceptable: a tampered cell could lie here, but not with a valid quote.
+    async fn handle_attest(&self, req: Request<Incoming>) -> Result<Response<Body>> {
+        const MAX_CHALLENGE_BYTES: usize = 4096;
+        let body = match Limited::new(req.into_body(), MAX_CHALLENGE_BYTES)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => {
+                return Ok(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "challenge too large",
+                ))
+            }
+        };
+        let Some((nonce, key_id)) = parse_challenge(&body) else {
+            return Ok(json_error(
+                StatusCode::BAD_REQUEST,
+                "challenge needs a 32-byte hex nonce",
+            ));
+        };
+        match self
+            .sealed
+            .challenge(&self.config, nonce, key_id.as_deref())
+            .await
+        {
+            Ok(Some(resp)) => Ok(json_ok(serde_json::to_vec(&resp)?)),
+            Ok(None) if key_id.is_some() => Ok(json_error(StatusCode::CONFLICT, "unknown_key")),
+            Ok(None) => Ok(json_error(
+                StatusCode::NOT_FOUND,
+                "this cell has no hardware evidence (CELL_ATTESTATION=none)",
+            )),
+            Err(err) => {
+                warn!(error = %err, "attestation challenge failed");
+                Ok(json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "attestation unavailable",
+                ))
+            }
+        }
+    }
+
     async fn handle_sealed(&self, req: Request<Incoming>) -> Result<Response<Body>> {
         if exceeds_content_length(&req, self.config.max_body_bytes) {
             return Ok(json_error(
@@ -337,7 +465,10 @@ impl ProxyService {
 
         // From here on every outcome, including errors, goes back sealed.
         let upstream = match self.build_sealed_upstream(&inner) {
-            Ok(req) => self.client.request(req).await.map_err(anyhow::Error::from),
+            Ok(req) => self.client.request(req).await.map_err(|err| {
+                let (status, message) = engine_failure(&err);
+                InnerRejected(status, message).into()
+            }),
             Err(err) => Err(err),
         };
 
@@ -345,6 +476,7 @@ impl ProxyService {
         match upstream {
             Ok(resp) => {
                 let (parts, body) = resp.into_parts();
+                log_engine_error(parts.status);
                 let head = ResponseHead {
                     status: parts.status.as_u16(),
                     content_type: parts
@@ -429,6 +561,31 @@ impl ProxyService {
     }
 }
 
+/// What to tell the caller when the engine gave no answer. Both are worth another try: the
+/// supervisor restarts a dead engine (`engine::spawn_supervisor`).
+fn engine_failure(err: &hyper_util::client::legacy::Error) -> (StatusCode, &'static str) {
+    let cause = std::error::Error::source(err).map(|e| e.to_string());
+    warn!(error = %err, cause = cause.as_deref().unwrap_or(""), "no answer from the engine");
+    if err.is_connect() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the inference engine is restarting; try again in a few seconds",
+        )
+    } else {
+        (
+            StatusCode::BAD_GATEWAY,
+            "the inference engine stopped while answering, it may be out of memory; try again",
+        )
+    }
+}
+
+/// Status only: the engine's message can quote the conversation.
+fn log_engine_error(status: StatusCode) {
+    if status.is_server_error() {
+        warn!(%status, "the engine answered with an error");
+    }
+}
+
 #[derive(Debug)]
 struct InnerRejected(StatusCode, &'static str);
 
@@ -507,6 +664,19 @@ fn tokio_stream_from(
     futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
 }
 
+fn parse_challenge(body: &[u8]) -> Option<([u8; 32], Option<String>)> {
+    let challenge: AttestChallenge = serde_json::from_slice(body).ok()?;
+    let hex = challenge.nonce.trim();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut nonce = [0u8; 32];
+    for (i, byte) in nonce.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some((nonce, challenge.key_id))
+}
+
 fn exceeds_content_length<B>(req: &Request<B>, max: usize) -> bool {
     req.headers()
         .get(header::CONTENT_LENGTH)
@@ -567,6 +737,17 @@ fn strip_hop_by_hop(headers: &mut hyper::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn challenge_nonce_must_be_32_hex_bytes() {
+        let ok = format!(r#"{{"nonce":"{}","key_id":"abcd"}}"#, "0f".repeat(32));
+        let (nonce, key) = parse_challenge(ok.as_bytes()).unwrap();
+        assert_eq!(nonce, [0x0f; 32]);
+        assert_eq!(key.as_deref(), Some("abcd"));
+        assert!(parse_challenge(br#"{"nonce":"00"}"#).is_none());
+        let bad = format!(r#"{{"nonce":"{}"}}"#, "zz".repeat(32));
+        assert!(parse_challenge(bad.as_bytes()).is_none());
+    }
 
     #[test]
     fn allowlist_admits_inference_routes_only() {

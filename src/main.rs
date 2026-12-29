@@ -15,7 +15,7 @@ mod e2e_tests;
 
 use anyhow::{Context, Result};
 use config::Config;
-use engine::{spawn_child_reaper, EngineHandle};
+use engine::{spawn_child_reaper, spawn_supervisor, EngineHandle};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -46,6 +46,8 @@ async fn main() -> Result<()> {
     tls::init_crypto_provider()?;
 
     let config = Config::from_env()?;
+    // TPM device and IMA log are root-only: open them before privileges are dropped.
+    attest::open_handles(&config);
     privilege::prepare_models_volume(&config.models_dir)?;
     privilege::harden_self()?;
     let guard_mode = guard::GuardMode::from_env()?;
@@ -85,6 +87,7 @@ async fn main() -> Result<()> {
     engine.start().await?;
 
     let engine = Arc::new(Mutex::new(engine));
+    spawn_supervisor(Arc::clone(&engine));
 
     let tls = Arc::new(RotatingTls::new(
         &config.tls_cert_cn,
@@ -92,7 +95,11 @@ async fn main() -> Result<()> {
     )?);
 
     let sealed = sealed::SealedKeys::new(&config).await?;
-    guard::spawn(guard_mode, std::sync::Arc::clone(&sealed));
+    guard::spawn(
+        guard_mode,
+        std::sync::Arc::clone(&sealed),
+        config.llama_server_bin.clone(),
+    );
     let proxy = Arc::new(ProxyService::new(
         config.clone(),
         Arc::clone(&engine),
@@ -171,6 +178,15 @@ async fn serve_connection(
         .header_read_timeout(HEADER_READ_TIMEOUT)
         .max_buf_size(64 * 1024);
     if let Err(err) = builder.http1_only().serve_connection(io, service).await {
+        // Clients keep a connection open for their next request; closing an unused one is
+        // routine and says nothing about the engine.
+        if err
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_timeout)
+        {
+            tracing::debug!("idle connection closed");
+            return Ok(());
+        }
         anyhow::bail!("serve HTTP connection: {err}");
     }
 
@@ -185,7 +201,7 @@ async fn handle_request(
         Ok(resp) => Ok(resp),
         Err(err) => {
             // Never echo internal errors (paths, engine output) to the caller.
-            error!(error = %err, "request failed");
+            error!(error = %format!("{err:#}"), "request failed");
             Ok(proxy::json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal server error",
