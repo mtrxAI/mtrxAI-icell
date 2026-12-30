@@ -43,6 +43,7 @@ Everything else on llama-server (`/slots`, `POST /props`, `/metrics`, `/lora-ada
 | `CELL_IMA_LOG` | `/sys/kernel/security/ima/binary_runtime_measurements_sha256` | IMA log sent with `POST /mtrxai/v1/attest` challenges (`off` disables; set explicitly to fail when it is missing) |
 | `CELL_GUARD` | `enforce` | intrusion guard: `enforce` wipes the key and stops on a debugger, `docker exec`/`nsenter` or `LD_PRELOAD`; `log`; `off` |
 | `LLAMA_EXTRA_ARGS` | empty | **performance flags only** (GPU layers, ctx, threads, batch, flash-attn, KV types, `--cache-ram`, …). llama.cpp's prompt cache is limited to a quarter of the container's memory (8 GiB at most) unless `--cache-ram` is set here |
+| `MODELS_MAX` | `4` | models loaded at the same time, vision models included; the one unused for longest makes room. Each request is answered by the model it names, which is loaded when needed. Use `1` when two models do not fit in memory together |
 | `MAX_BODY_BYTES` | 32 MiB | request body cap |
 | `MAX_CONNECTIONS` | 256 | concurrent TLS connections |
 | `MODEL_MAX_BYTES` | 80 GiB | HF pull size cap (checked before download) |

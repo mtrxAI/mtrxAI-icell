@@ -18,16 +18,9 @@ const PASSTHROUGH_ENV: &[&str] = &[
 ];
 const PASSTHROUGH_ENV_PREFIXES: &[&str] = &["NVIDIA_", "GGML_VK_", "GGML_SYCL_"];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LlamaMode {
-    Router,
-    Model { path: String },
-}
-
 pub struct LlamaEngine {
     child: Option<Child>,
     config: Config,
-    mode: LlamaMode,
     /// Started and not stopped on purpose: a missing process is then a crash.
     wanted: bool,
 }
@@ -37,56 +30,11 @@ impl LlamaEngine {
         Self {
             child: None,
             config,
-            mode: LlamaMode::Router,
             wanted: false,
         }
     }
 
     pub async fn start(&mut self) -> Result<()> {
-        self.start_mode(self.mode.clone()).await
-    }
-
-    pub async fn restart_mode(&mut self, mode: LlamaMode) -> Result<()> {
-        self.stop();
-        self.mode = mode.clone();
-        self.start_mode(mode).await
-    }
-
-    pub fn mode(&self) -> LlamaMode {
-        self.mode.clone()
-    }
-
-    /// The engine should be running and its process is gone.
-    pub fn crashed(&mut self) -> bool {
-        self.wanted && !self.child_alive()
-    }
-
-    fn child_alive(&mut self) -> bool {
-        let alive = match self.child.as_mut().map(Child::try_wait) {
-            Some(Ok(None)) => true,
-            // An error means that the reaper collected the exit status first.
-            Some(Ok(Some(_)) | Err(_)) | None => false,
-        };
-        if !alive {
-            // Its pid may belong to another process by now: never signal it.
-            self.child = None;
-        }
-        alive
-    }
-
-    pub fn stop(&mut self) {
-        self.wanted = false;
-        if !self.child_alive() {
-            return;
-        }
-        if let Some(mut child) = self.child.take() {
-            info!("stopping llama-server");
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
-    async fn start_mode(&mut self, mode: LlamaMode) -> Result<()> {
         self.wanted = true;
         if let Err(err) = std::fs::create_dir_all(&self.config.models_dir) {
             tracing::warn!(
@@ -105,25 +53,15 @@ impl LlamaEngine {
             .arg("--no-webui")
             .arg("--no-slots");
 
-        match &mode {
-            LlamaMode::Router => {
-                cmd.arg("--models-dir")
-                    .arg(&self.config.models_dir)
-                    .arg("--models-autoload")
-                    .arg("--models-max")
-                    .arg(self.config.models_max.to_string());
-            }
-            LlamaMode::Model { path } => {
-                cmd.arg("--model").arg(path);
-                // Vision models: attach the paired projector so chat requests accept images.
-                if let Some(mmproj) =
-                    crate::models::mmproj::find_for_model(std::path::Path::new(path))
-                {
-                    info!(mmproj = %mmproj.display(), "enabling image input");
-                    cmd.arg("--mmproj").arg(mmproj);
-                }
-            }
-        }
+        // The router runs every model, so that each request is answered by the model it names.
+        let preset = crate::models::mmproj::write_preset(&self.config)?;
+        cmd.arg("--models-dir")
+            .arg(&self.config.models_dir)
+            .arg("--models-preset")
+            .arg(preset)
+            .arg("--models-autoload")
+            .arg("--models-max")
+            .arg(self.config.models_max.to_string());
 
         if let Some(mib) = default_cache_ram_mib(&self.config.llama_extra_args, memory_limit_mib())
         {
@@ -166,7 +104,6 @@ impl LlamaEngine {
             host = %self.config.llama_host,
             port = self.config.llama_port,
             models_dir = %self.config.models_dir,
-            mode = ?mode,
             "starting llama-server"
         );
 
@@ -175,6 +112,41 @@ impl LlamaEngine {
 
         self.wait_for_health().await?;
         Ok(())
+    }
+
+    pub async fn restart(&mut self) -> Result<()> {
+        self.stop();
+        self.start().await
+    }
+
+    /// The engine should be running and its process is gone.
+    pub fn crashed(&mut self) -> bool {
+        self.wanted && !self.child_alive()
+    }
+
+    fn child_alive(&mut self) -> bool {
+        let alive = match self.child.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => true,
+            // An error means that the reaper collected the exit status first.
+            Some(Ok(Some(_)) | Err(_)) | None => false,
+        };
+        if !alive {
+            // Its pid may belong to another process by now: never signal it.
+            self.child = None;
+        }
+        alive
+    }
+
+    pub fn stop(&mut self) {
+        self.wanted = false;
+        if !self.child_alive() {
+            return;
+        }
+        if let Some(mut child) = self.child.take() {
+            info!("stopping llama-server");
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     async fn wait_for_health(&mut self) -> Result<()> {
@@ -253,9 +225,6 @@ fn parse_mem_total_mib(meminfo: &str) -> Option<u64> {
 
 const CRASH_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(30);
-/// After this many failed restarts of a dedicated model, go back to router mode so that the
-/// cell can serve its other models.
-const MODEL_RESTART_ATTEMPTS: u32 = 3;
 
 /// Restart llama-server when it dies (out of memory, GPU error, ...). Without this the cell
 /// stays up and refuses every request until somebody loads a model by hand.
@@ -269,16 +238,8 @@ pub fn spawn_supervisor(engine: Arc<Mutex<LlamaEngine>>) {
             if !engine.crashed() {
                 continue;
             }
-            let mut mode = engine.mode();
-            if failures >= MODEL_RESTART_ATTEMPTS && mode != LlamaMode::Router {
-                warn!(mode = ?mode, "model keeps failing; going back to router mode");
-                mode = LlamaMode::Router;
-            }
-            warn!(
-                mode = ?mode,
-                "llama-server stopped unexpectedly (often out of memory); restarting it"
-            );
-            match engine.restart_mode(mode).await {
+            warn!("llama-server stopped unexpectedly (often out of memory); restarting it");
+            match engine.restart().await {
                 Ok(()) => failures = 0,
                 Err(err) => {
                     failures += 1;
