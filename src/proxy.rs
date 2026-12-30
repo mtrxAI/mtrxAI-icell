@@ -77,6 +77,8 @@ const ALLOWED_POST: &[&str] = &[
     "/v1/reranking",
     "/rerank",
     "/reranking",
+    "/v1/audio/transcriptions",
+    "/audio/transcriptions",
     "/infill",
     "/tokenize",
     "/detokenize",
@@ -740,6 +742,10 @@ mod tests {
             "/v1/chat/completions"
         ));
         assert!(inference_route_allowed(&Method::POST, "/v1/embeddings"));
+        assert!(inference_route_allowed(
+            &Method::POST,
+            "/v1/audio/transcriptions"
+        ));
         assert!(inference_route_allowed(&Method::GET, "/health"));
         assert!(inference_route_allowed(&Method::GET, "/v1/models"));
         for (method, path) in [

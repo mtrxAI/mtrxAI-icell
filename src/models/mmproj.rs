@@ -1,13 +1,15 @@
-//! Multimodal projector (`mmproj`) files for vision models.
+//! Multimodal projector (`mmproj`) files for vision and speech models.
 //!
 //! A pull from a Hugging Face repo that ships an `mmproj*.gguf` stores it next to the model as
 //! `<model stem>.mmproj.gguf`, so the pairing is explicit even when several models share the
 //! models folder (repos often use generic names such as `mmproj-F16.gguf`). llama-server's router
 //! does not pair files in a flat folder by itself: a preset file tells it which projector goes
-//! with which model, which enables image input on `/v1/chat/completions`.
+//! with which model, which enables image and audio input on `/v1/chat/completions` and
+//! `/v1/audio/transcriptions`.
 
 use crate::config::Config;
 use anyhow::{Context, Result};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use tracing::warn;
 
@@ -43,6 +45,34 @@ pub fn find_for_model(model_path: &Path) -> Option<PathBuf> {
         .into_iter()
         .map(|n| dir.join(n))
         .find(|p| p.is_file())
+}
+
+/// What a projector lets its model take besides text.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProjectorInput {
+    pub vision: bool,
+    pub audio: bool,
+}
+
+/// Read it from the metadata at the start of the file. A projector that does not say is an image
+/// one: the first ones knew nothing else.
+pub fn input_of(projector: &Path) -> ProjectorInput {
+    const HEADER_BYTES: u64 = 64 * 1024;
+    let mut header = Vec::new();
+    if let Ok(file) = std::fs::File::open(projector) {
+        let _ = file.take(HEADER_BYTES).read_to_end(&mut header);
+    }
+    let audio = gguf_bool(&header, "clip.has_audio_encoder").unwrap_or(false);
+    let vision = gguf_bool(&header, "clip.has_vision_encoder").unwrap_or(!audio);
+    ProjectorInput { vision, audio }
+}
+
+/// A boolean of a GGUF header: its key, the type (7, little endian) and one byte.
+fn gguf_bool(header: &[u8], key: &str) -> Option<bool> {
+    let mut entry = key.as_bytes().to_vec();
+    entry.extend(7u32.to_le_bytes());
+    let at = header.windows(entry.len()).position(|w| w == entry)?;
+    header.get(at + entry.len()).map(|v| *v != 0)
 }
 
 /// Write the router's preset file: one section per model, named as the router names the models of
@@ -98,6 +128,29 @@ fn preset(models_dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projector_input_comes_from_its_metadata() {
+        let path = std::env::temp_dir().join(format!("icell-projector-{}", std::process::id()));
+        let input = |entries: &[(&str, bool)]| {
+            let mut gguf = b"GGUF\x03\0\0\0".to_vec();
+            for (key, value) in entries {
+                gguf.extend((key.len() as u64).to_le_bytes());
+                gguf.extend(key.as_bytes());
+                gguf.extend(7u32.to_le_bytes());
+                gguf.push(u8::from(*value));
+            }
+            std::fs::write(&path, gguf).unwrap();
+            let i = input_of(&path);
+            (i.vision, i.audio)
+        };
+        let (vision, audio) = ("clip.has_vision_encoder", "clip.has_audio_encoder");
+        assert_eq!(input(&[]), (true, false), "an old image projector");
+        assert_eq!(input(&[(vision, true), (audio, true)]), (true, true));
+        assert_eq!(input(&[(audio, true)]), (false, true), "speech only");
+        assert_eq!(input(&[(vision, true), (audio, false)]), (true, false));
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn names() {

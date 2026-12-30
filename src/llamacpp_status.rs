@@ -203,13 +203,19 @@ pub fn model_entry(id: &str, loaded: bool) -> Value {
     })
 }
 
-/// Model entry, flagged `vision` when a paired projector sits next to the model file.
+/// Model entry, flagged `vision` and `audio` when the projector next to the model file takes
+/// images and sound.
 pub fn model_entry_in(models_dir: &str, id: &str, loaded: bool) -> Value {
     let mut v = model_entry(id, loaded);
-    let vision =
-        crate::models::mmproj::find_for_model(&std::path::Path::new(models_dir).join(id)).is_some();
-    if vision {
-        v["vision"] = serde_json::json!(true);
+    if let Some(projector) = crate::models::mmproj::find_for_model(&Path::new(models_dir).join(id))
+    {
+        let input = crate::models::mmproj::input_of(&projector);
+        if input.vision {
+            v["vision"] = serde_json::json!(true);
+        }
+        if input.audio {
+            v["audio"] = serde_json::json!(true);
+        }
     }
     v
 }
