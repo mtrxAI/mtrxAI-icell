@@ -215,8 +215,9 @@ impl ModelsService {
             return bad_request("invalid load request json");
         };
 
-        let mut engine = self.engine.lock().await;
-        lifecycle::load_model(&self.config, &mut engine, parsed.model.trim())
+        // Held so that the engine is neither stopped nor restarted meanwhile.
+        let _engine = self.engine.lock().await;
+        lifecycle::load_model(&self.config, parsed.model.trim())
             .await
             .context("load model")?;
 
@@ -262,8 +263,8 @@ impl ModelsService {
             return bad_request("invalid delete request json");
         };
 
-        let mut engine = self.engine.lock().await;
-        lifecycle::delete_model(&self.config, &mut engine, parsed.filename.trim())
+        let _engine = self.engine.lock().await;
+        lifecycle::delete_model(&self.config, parsed.filename.trim())
             .await
             .context("delete model")?;
 
@@ -283,10 +284,8 @@ impl ModelsService {
                 info!(job_id = %job_id, path = %path.display(), model_id = %model_id, "model pull completed");
 
                 if self.config.auto_load_after_pull {
-                    let mut engine = self.engine.lock().await;
-                    if let Err(err) =
-                        lifecycle::auto_load_after_pull(&self.config, &mut engine, &model_id).await
-                    {
+                    let _engine = self.engine.lock().await;
+                    if let Err(err) = lifecycle::load_model(&self.config, &model_id).await {
                         warn!(error = %err, model_id = %model_id, "auto-load after pull failed");
                     }
                 } else {

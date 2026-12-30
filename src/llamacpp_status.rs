@@ -40,29 +40,7 @@ pub fn router_status_is_loaded(status: &str) -> bool {
     )
 }
 
-pub fn model_path_matches(loaded_path: &str, model_id: &str) -> bool {
-    let loaded = Path::new(loaded_path);
-    let model = Path::new(model_id);
-    if loaded == model {
-        return true;
-    }
-    if loaded.ends_with(model) {
-        return true;
-    }
-    loaded
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name == model_id)
-}
-
-pub fn is_model_loaded(
-    model_id: &str,
-    single_model_path: Option<&str>,
-    router_states: &HashMap<String, String>,
-) -> bool {
-    if single_model_path.is_some_and(|path| model_path_matches(path, model_id)) {
-        return true;
-    }
+pub fn is_model_loaded(model_id: &str, router_states: &HashMap<String, String>) -> bool {
     if router_state_is_loaded(router_states, model_id) {
         return true;
     }
@@ -206,16 +184,6 @@ pub fn collect_model_ids(models_dir: &str, router_states: &HashMap<String, Strin
         }
     }
     for id in router_states.keys() {
-        // A dedicated llama-server (vision models) names its model by full path: that is the
-        // file already found above.
-        let id = if Path::new(id).is_absolute() {
-            Path::new(id)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(id)
-        } else {
-            id
-        };
         if id.to_ascii_lowercase().ends_with(".gguf") && !crate::models::mmproj::is_mmproj(id) {
             ids.insert(id.to_string());
         }
@@ -246,16 +214,12 @@ pub fn model_entry_in(models_dir: &str, id: &str, loaded: bool) -> Value {
     v
 }
 
-pub fn build_v1_models_payload(
-    models_dir: &str,
-    single_model_path: Option<&str>,
-    router_states: &HashMap<String, String>,
-) -> Value {
+pub fn build_v1_models_payload(models_dir: &str, router_states: &HashMap<String, String>) -> Value {
     let ids = collect_model_ids(models_dir, router_states);
     let data: Vec<Value> = ids
         .iter()
         .map(|id| {
-            let loaded = is_model_loaded(id, single_model_path, router_states);
+            let loaded = is_model_loaded(id, router_states);
             model_entry_in(models_dir, id, loaded)
         })
         .collect();
@@ -279,7 +243,7 @@ mod tests {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
         let d = dir.display().to_string();
-        let v = build_v1_models_payload(&d, None, &HashMap::new());
+        let v = build_v1_models_payload(&d, &HashMap::new());
         let data = v["data"].as_array().unwrap();
         let ids: Vec<&str> = data.iter().map(|m| m["id"].as_str().unwrap()).collect();
         assert_eq!(
@@ -288,34 +252,6 @@ mod tests {
         );
         assert_eq!(data[0]["vision"], true);
         assert!(data[1].get("vision").is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn model_loaded_by_full_path_is_listed_once() {
-        let dir = std::env::temp_dir().join(format!("icell-path-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("gemma.gguf"), b"x").unwrap();
-        std::fs::write(dir.join("other.gguf"), b"x").unwrap();
-        let loaded = dir.join("gemma.gguf").display().to_string();
-        let payload = serde_json::json!({ "data": [{ "id": loaded }] });
-        let v = build_v1_models_payload(
-            &dir.display().to_string(),
-            Some(&loaded),
-            &parse_router_model_states(&payload),
-        );
-        let models: Vec<(&str, bool)> = v["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| {
-                (
-                    m["id"].as_str().unwrap(),
-                    m["_status"]["loaded"].as_bool().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(models, vec![("gemma.gguf", true), ("other.gguf", false)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -340,34 +276,18 @@ mod tests {
     }
 
     #[test]
-    fn model_path_matches_basename_and_suffix() {
-        assert!(model_path_matches("/models/foo.gguf", "foo.gguf"));
-        assert!(model_path_matches("models/foo.gguf", "foo.gguf"));
-        assert!(!model_path_matches("/models/foo.gguf", "bar.gguf"));
-    }
-
-    #[test]
     fn is_model_loaded_uses_router_state_in_router_mode() {
         let mut states = HashMap::new();
         states.insert("a.gguf".to_string(), "loaded".to_string());
-        assert!(is_model_loaded("a.gguf", None, &states));
-        assert!(!is_model_loaded("b.gguf", None, &states));
-    }
-
-    #[test]
-    fn is_model_loaded_uses_single_model_path() {
-        assert!(is_model_loaded(
-            "foo.gguf",
-            Some("/models/foo.gguf"),
-            &HashMap::new()
-        ));
+        assert!(is_model_loaded("a.gguf", &states));
+        assert!(!is_model_loaded("b.gguf", &states));
     }
 
     #[test]
     fn is_model_loaded_matches_router_stem_ids() {
         let mut states = HashMap::new();
         states.insert("gemma-4".to_string(), "loaded".to_string());
-        assert!(is_model_loaded("gemma-4.gguf", None, &states));
+        assert!(is_model_loaded("gemma-4.gguf", &states));
     }
 
     #[test]
@@ -400,7 +320,7 @@ mod tests {
     fn build_payload_marks_router_loaded_models() {
         let mut states = HashMap::new();
         states.insert("remote.gguf".to_string(), "loaded".to_string());
-        let payload = build_v1_models_payload("/models", None, &states);
+        let payload = build_v1_models_payload("/models", &states);
         let data = payload.get("data").and_then(|d| d.as_array()).unwrap();
         let remote = data
             .iter()

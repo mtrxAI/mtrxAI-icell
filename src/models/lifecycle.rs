@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::engine::{EngineHandle, LlamaMode};
+use crate::engine::EngineHandle;
 use crate::llamacpp_status::{
     fetch_router_models, parse_router_model_states, resolve_router_model_id,
     router_load_error_is_already_running, router_status_is_loaded,
@@ -8,87 +8,30 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 use tracing::warn;
 
-pub async fn load_model(config: &Config, engine: &mut EngineHandle, model_ref: &str) -> Result<()> {
-    load_llamacpp(config, engine, model_ref).await
-}
-
-pub async fn unload_model(engine: &mut EngineHandle) -> Result<()> {
-    engine
-        .restart_mode(LlamaMode::Router)
-        .await
-        .context("restart llama-server in router mode")
-}
-
-pub async fn delete_model(
-    config: &Config,
-    engine: &mut EngineHandle,
-    model_ref: &str,
-) -> Result<()> {
-    delete_llamacpp(config, engine, model_ref).await
-}
-
-pub fn register_after_pull(config: &Config, gguf_path: &Path) -> String {
-    super::model_id_from_path(gguf_path, &config.models_dir)
-}
-
-pub async fn auto_load_after_pull(
-    config: &Config,
-    engine: &mut EngineHandle,
-    model_id: &str,
-) -> Result<()> {
-    load_model(config, engine, model_id).await
-}
-
-async fn load_llamacpp(config: &Config, engine: &mut EngineHandle, model_ref: &str) -> Result<()> {
+pub async fn load_model(config: &Config, model_ref: &str) -> Result<()> {
     let filename = normalize_gguf_filename(model_ref)?;
     super::validate_filename(&filename)?;
     let model_path = super::safe_join(&config.models_dir, &filename)?;
     if !model_path.exists() {
         bail!("model file not found: {}", model_path.display());
     }
-
-    // The router cannot attach a projector to a model in a flat models folder: vision models
-    // always get a dedicated llama-server with `--mmproj`.
-    let has_mmproj = super::mmproj::find_for_model(&model_path).is_some();
-    let use_router = !has_mmproj && engine.mode() == LlamaMode::Router;
-    if use_router {
-        match llamacpp_router_load(config, &filename).await {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    model = %filename,
-                    "router load failed; falling back to dedicated llama-server model mode"
-                );
-            }
-        }
-    }
-
-    engine
-        .restart_mode(LlamaMode::Model {
-            path: model_path.display().to_string(),
-        })
-        .await
-        .context("restart llama-server with model")?;
-    Ok(())
+    llamacpp_router_load(config, &filename).await
 }
 
-async fn delete_llamacpp(
-    config: &Config,
-    engine: &mut EngineHandle,
-    model_ref: &str,
-) -> Result<()> {
+pub async fn unload_model(engine: &mut EngineHandle) -> Result<()> {
+    engine.restart().await.context("restart llama-server")
+}
+
+pub fn register_after_pull(config: &Config, gguf_path: &Path) -> String {
+    super::model_id_from_path(gguf_path, &config.models_dir)
+}
+
+pub async fn delete_model(config: &Config, model_ref: &str) -> Result<()> {
     use tokio::fs;
 
     let filename = normalize_gguf_filename(model_ref)?;
     super::validate_filename(&filename)?;
     let path = super::safe_join(&config.models_dir, &filename)?;
-
-    if let LlamaMode::Model { path: loaded } = engine.mode() {
-        if Path::new(&loaded) == path {
-            engine.restart_mode(LlamaMode::Router).await.ok();
-        }
-    }
 
     let projector = super::mmproj::find_for_model(&path);
     fs::remove_file(&path)
@@ -100,14 +43,24 @@ async fn delete_llamacpp(
     }) {
         let _ = fs::remove_file(p).await;
     }
+    // Also unloads the model if it is running.
+    if reload_router(config).await.is_err() {
+        warn!(model = %filename, "llama-server did not reload its models");
+    }
     Ok(())
+}
+
+/// Make the router look at the models folder, and at the projectors in it, again.
+async fn reload_router(config: &Config) -> Result<serde_json::Value> {
+    super::mmproj::write_preset(config)?;
+    fetch_router_models(config, true)
+        .await
+        .context("reload llama-server router model catalog")
 }
 
 pub async fn llamacpp_router_load(config: &Config, model_ref: &str) -> Result<()> {
     let upstream = config.upstream_base();
-    let payload = fetch_router_models(config, true)
-        .await
-        .context("reload llama-server router model catalog")?;
+    let payload = reload_router(config).await?;
 
     let router_id = resolve_router_model_id(&payload, model_ref).with_context(|| {
         format!("model '{model_ref}' not found in llama-server router catalog after reload")

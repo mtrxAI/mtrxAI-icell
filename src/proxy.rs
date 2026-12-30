@@ -1,5 +1,5 @@
 use crate::config::{Config, ENGINE, INFERENCE_API};
-use crate::engine::{EngineHandle, LlamaMode};
+use crate::engine::EngineHandle;
 use crate::llamacpp_status::{build_v1_models_payload, fetch_router_model_states};
 use crate::models::{authorized, ModelsService};
 use crate::sealed::SealedKeys;
@@ -98,7 +98,6 @@ pub struct ProxyService {
     config: Config,
     client: Client<HttpConnector, Body>,
     upstream_base: String,
-    engine: Arc<Mutex<EngineHandle>>,
     models: ModelsService,
     sealed: Arc<SealedKeys>,
     engine_auth: HeaderValue,
@@ -112,7 +111,7 @@ impl ProxyService {
         sealed: Arc<SealedKeys>,
     ) -> Result<Self> {
         let upstream_base = config.upstream_base();
-        let models = ModelsService::new(config.clone(), engine.clone());
+        let models = ModelsService::new(config.clone(), engine);
         let client: Client<HttpConnector, Body> = Client::builder(TokioExecutor::new())
             // llama-server closes an idle connection after 5 s: never send a request on
             // one that it is about to close.
@@ -126,7 +125,6 @@ impl ProxyService {
             config,
             client,
             upstream_base,
-            engine,
             models,
             sealed,
             engine_auth,
@@ -258,22 +256,8 @@ impl ProxyService {
     }
 
     async fn v1_models(&self) -> Result<Response<Body>> {
-        // The lock is held while the engine starts: list the models without waiting for it, or
-        // clients would think that the cell is gone.
-        let mode = tokio::time::timeout(Duration::from_secs(1), self.engine.lock())
-            .await
-            .map(|engine| engine.mode());
-        let single_model_path = match mode {
-            Ok(LlamaMode::Model { path }) => Some(path),
-            Ok(LlamaMode::Router) | Err(_) => None,
-        };
-
         let router_states = fetch_router_model_states(&self.config).await;
-        let payload = build_v1_models_payload(
-            &self.config.models_dir,
-            single_model_path.as_deref(),
-            &router_states,
-        );
+        let payload = build_v1_models_payload(&self.config.models_dir, &router_states);
         Ok(json_ok(serde_json::to_vec(&payload)?))
     }
 
