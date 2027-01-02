@@ -1,7 +1,10 @@
-use crate::config::Config;
+use crate::config::{split_extra_args, Config};
+use crate::models::settings::{self, Settings};
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
+use std::io::Read;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
@@ -44,7 +47,8 @@ impl LlamaEngine {
             );
         }
 
-        let mut cmd = Command::new(&self.config.llama_server_bin);
+        learn_flags(&self.config.llama_server_bin).await;
+        let mut cmd = engine_command(&self.config.llama_server_bin);
         cmd.arg("--host")
             .arg(&self.config.llama_host)
             .arg("--port")
@@ -61,39 +65,12 @@ impl LlamaEngine {
             .arg(preset)
             .arg("--models-autoload")
             .arg("--models-max")
-            .arg(self.config.models_max.to_string());
+            .arg(models_max(&self.config).to_string())
+            // The other settings are in the preset file, where each model can change them.
+            .args(split_extra_args(&self.config.llama_extra_args).1);
 
-        if let Some(mib) = default_cache_ram_mib(&self.config.llama_extra_args, memory_limit_mib())
-        {
-            cmd.arg("--cache-ram").arg(mib.to_string());
-        }
-        for arg in &self.config.llama_extra_args {
-            cmd.arg(arg);
-        }
-
-        // Start from an empty environment: llama-server reads LLAMA_ARG_* variables, so an
-        // inherited LLAMA_ARG_ENDPOINT_SLOTS / LLAMA_ARG_SLOT_SAVE_PATH / LLAMA_ARG_TOOLS
-        // set on the container would silently bypass the flag allowlist above.
-        cmd.env_clear();
-        for key in PASSTHROUGH_ENV {
-            if let Ok(value) = std::env::var(key) {
-                cmd.env(key, value);
-            }
-        }
-        for (key, value) in std::env::vars() {
-            if PASSTHROUGH_ENV_PREFIXES
-                .iter()
-                .any(|prefix| key.starts_with(prefix))
-            {
-                cmd.env(key, value);
-            }
-        }
         // Key the engine with a per-boot secret (env, not argv: argv is world-readable in /proc).
         cmd.env("LLAMA_API_KEY", &self.config.engine_api_key);
-        cmd.env("HOME", "/tmp");
-        cmd.env("HF_HOME", "/tmp/huggingface");
-        cmd.env("XDG_CACHE_HOME", "/tmp/.cache");
-
         cmd.stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
@@ -182,6 +159,102 @@ impl Drop for LlamaEngine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Start from an empty environment: llama-server reads LLAMA_ARG_* variables, so an inherited
+/// LLAMA_ARG_ENDPOINT_SLOTS / LLAMA_ARG_SLOT_SAVE_PATH / LLAMA_ARG_TOOLS set on the container
+/// would silently bypass the option allowlist.
+fn engine_command(bin: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env_clear();
+    for key in PASSTHROUGH_ENV {
+        if let Ok(value) = std::env::var(key) {
+            cmd.env(key, value);
+        }
+    }
+    for (key, value) in std::env::vars() {
+        if PASSTHROUGH_ENV_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+        {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("HOME", "/tmp");
+    cmd.env("HF_HOME", "/tmp/huggingface");
+    cmd.env("XDG_CACHE_HOME", "/tmp/.cache");
+    cmd
+}
+
+/// How many models may be loaded: as set in the settings file, else `MODELS_MAX`.
+pub fn models_max(config: &Config) -> u32 {
+    settings::parse_file(&settings::read(config))
+        .models_max
+        .unwrap_or(config.models_max)
+}
+
+/// What every model starts from: `LLAMA_EXTRA_ARGS` and the limit of the prompt cache.
+pub fn default_settings(config: &Config) -> Settings {
+    let (mut defaults, _) = split_extra_args(&config.llama_extra_args);
+    if let Some(mib) = default_cache_ram_mib(&config.llama_extra_args, memory_limit_mib()) {
+        defaults.insert("cache-ram".into(), mib.to_string());
+    }
+    defaults
+}
+
+static FLAGS: OnceLock<HashSet<String>> = OnceLock::new();
+const HELP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The flags of the engine in this image, once [`learn_flags`] has read them.
+pub fn supported_flags() -> Option<&'static HashSet<String>> {
+    FLAGS.get()
+}
+
+/// Read them from `llama-server --help`: they change between versions, and the router refuses a
+/// preset file with an option that it does not know.
+async fn learn_flags(bin: &str) {
+    if FLAGS.get().is_some() {
+        return;
+    }
+    let mut cmd = engine_command(bin);
+    cmd.arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::privilege::harden_child(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else { return };
+    let Some(mut stdout) = child.stdout.take() else {
+        return;
+    };
+    let read = tokio::task::spawn_blocking(move || {
+        let mut help = Vec::new();
+        let _ = stdout.read_to_end(&mut help);
+        String::from_utf8_lossy(&help).into_owned()
+    });
+    let help = tokio::time::timeout(HELP_TIMEOUT, read).await;
+    if help.is_err() {
+        // Still running, so the pid is still its own.
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    match help.ok().and_then(Result::ok).map(|h| parse_help(&h)) {
+        Some(flags) if flags.contains("--ctx-size") => {
+            let _ = FLAGS.set(flags);
+        }
+        _ => warn!("could not read the options of llama-server; settings are not checked"),
+    }
+}
+
+fn parse_help(help: &str) -> HashSet<String> {
+    help.lines()
+        .filter(|line| line.starts_with('-'))
+        .flat_map(|line| {
+            line.split([',', ' '])
+                .filter(|w| !w.is_empty())
+                .take_while(|w| w.starts_with('-'))
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// llama-server keeps earlier prompts in up to 8 GiB of RAM by default. That is more than a
@@ -304,6 +377,18 @@ mod tests {
     }
 
     #[test]
+    fn flags_come_from_the_start_of_the_help_lines() {
+        let flags = parse_help(
+            "----- common params -----\n\n-c,    --ctx-size N        size (see --fit)\n\
+             --jinja, --no-jinja        use jinja\n      - auto: needs --mlock\n",
+        );
+        for flag in ["-c", "--ctx-size", "--jinja", "--no-jinja"] {
+            assert!(flags.contains(flag), "{flag}");
+        }
+        assert!(!flags.contains("--fit") && !flags.contains("--mlock"));
+    }
+
+    #[test]
     fn restart_delay_grows_and_is_bounded() {
         assert_eq!(restart_delay(1), Duration::from_secs(2));
         assert_eq!(restart_delay(3), Duration::from_secs(8));
@@ -323,7 +408,7 @@ mod tests {
         std::fs::write(
             &bin,
             format!(
-                "#!/bin/sh\necho $$ >> {}/pids\nexec python3 -c '\nimport http.server as h\n\
+                "#!/bin/sh\n[ \"$1\" = --help ] && exit\necho $$ >> {}/pids\nexec python3 -c '\nimport http.server as h\n\
                  class H(h.BaseHTTPRequestHandler):\n def do_GET(s):\n  s.send_response(200); s.end_headers()\n\
                  h.HTTPServer((\"127.0.0.1\", {port}), H).serve_forever()'\n",
                 dir.display()

@@ -344,3 +344,96 @@ async fn dead_engine_is_a_retryable_error_not_a_500() {
     assert_eq!(resp.status(), 503);
     assert!(resp.text().await.unwrap().contains("restarting"));
 }
+
+/// Model settings: saved in the models folder, handed to the router, and taken back when the
+/// router refuses them.
+#[tokio::test]
+async fn model_settings_are_saved_applied_and_rolled_back() {
+    use serde_json::{json, Value};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = std::env::temp_dir().join(format!("icell-settings-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("qwen.gguf"), b"x").unwrap();
+    let mut config = test_config();
+    config.models_dir = dir.display().to_string();
+
+    // A router that fails to reload a preset file with a seed in it.
+    let preset = Arc::new(Mutex::new(std::path::PathBuf::new()));
+    let engine_preset = Arc::clone(&preset);
+    let engine_addr = serve(move |req: Request<Incoming>| {
+        let preset = std::fs::read_to_string(&*engine_preset.lock().unwrap()).unwrap_or_default();
+        let reload = req.uri().query() == Some("reload=1");
+        async move {
+            if reload && preset.contains("seed") {
+                return crate::proxy::json_error(
+                    hyper::StatusCode::INTERNAL_SERVER_ERROR,
+                    "bad preset",
+                );
+            }
+            let models = json!({ "data": [{ "id": "qwen", "status": { "value": "unloaded" } }] });
+            Response::new(crate::proxy::full_body(Full::new(Bytes::from(
+                models.to_string(),
+            ))))
+        }
+    })
+    .await;
+    config.llama_port = engine_addr.port();
+    *preset.lock().unwrap() = crate::models::mmproj::write_preset(&config).unwrap();
+    let engine = Arc::new(tokio::sync::Mutex::new(EngineHandle::new(config.clone())));
+    let sealed = SealedKeys::new(&config).await.unwrap();
+    let proxy = Arc::new(ProxyService::new(config.clone(), engine, sealed).unwrap());
+    let addr = serve(move |req| {
+        let proxy = Arc::clone(&proxy);
+        async move { proxy.handle(req).await.unwrap() }
+    })
+    .await;
+    let url = format!("http://{addr}/mtrxai/v1/models/config");
+    let put = |body: Value| {
+        let req = client()
+            .put(&url)
+            .bearer_auth(&config.cell_admin_token)
+            .json(&body);
+        async move {
+            let resp = req.send().await.unwrap();
+            (
+                resp.status().as_u16(),
+                resp.json::<Value>().await.unwrap_or_default(),
+            )
+        }
+    };
+    let generated = || std::fs::read_to_string(&*preset.lock().unwrap()).unwrap();
+
+    assert_eq!(client().get(&url).send().await.unwrap().status(), 401);
+    let (status, body) = put(json!({ "model": "qwen.gguf", "flags": "-c 4096 -ncmoe 20" })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["models"][0]["settings"]["n-cpu-moe"], "20");
+    assert!(generated().contains("alias = qwen.gguf\nctx-size = 4096\nn-cpu-moe = 20\n"));
+    let saved = std::fs::read_to_string(dir.join("models.ini")).unwrap();
+    assert_eq!(saved, "[qwen]\nctx-size = 4096\nn-cpu-moe = 20\n");
+
+    for bad in [
+        json!({ "model": "qwen.gguf", "flags": "--slot-save-path /models" }),
+        json!({ "model": "other.gguf", "flags": "-c 1" }),
+        json!({ "model": "../qwen.gguf", "flags": "-c 1" }),
+        json!({ "model": "qwen.gguf", "settings": { "ctx-size": "1\nslots = 1" } }),
+        json!({ "file": "[qwen]\nslots = true\n" }),
+        json!({ "models_max": 0 }),
+        json!({ "model": "qwen.gguf" }),
+        // The router refuses this one.
+        json!({ "model": "*", "settings": { "seed": "1" } }),
+    ] {
+        let (status, body) = put(bad.clone()).await;
+        assert_eq!(status, 400, "{bad} -> {body}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("models.ini")).unwrap(),
+            saved
+        );
+        assert!(!generated().contains("seed"));
+    }
+
+    let (status, body) = put(json!({ "file": "[*]\nmodels-max = 4\n[qwen]\nc = 1024\n" })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["models_max"], 4);
+    assert!(generated().ends_with("ctx-size = 1024\n"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

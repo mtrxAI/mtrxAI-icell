@@ -1,3 +1,4 @@
+use crate::models::settings::{add, find_option, fits_in_file, Kind, Settings};
 use anyhow::{bail, Context, Result};
 use std::net::IpAddr;
 use std::time::Duration;
@@ -6,79 +7,6 @@ use std::time::Duration;
 pub const ENGINE: &str = "llamacpp";
 /// API dialect of the engine.
 pub const INFERENCE_API: &str = "openai";
-
-/// llama-server flags an operator may pass through `LLAMA_EXTRA_ARGS`. Everything else is
-/// refused: several llama-server options can persist or expose conversations (`--slots`,
-/// `--slot-save-path`, `--log-prompts-dir`, `--log-file`, `--verbose`), open new surfaces
-/// (`--tools`, `--connect`, `--ui-mcp-proxy`, `--media-path`, `--metrics`, `--props`) or move
-/// the engine off loopback (`--host`, `--port`, `--api-key`).
-const ALLOWED_EXTRA_FLAGS: &[(&str, bool)] = &[
-    // (flag, takes_value)
-    ("-ngl", true),
-    ("--n-gpu-layers", true),
-    ("--gpu-layers", true),
-    ("-c", true),
-    ("--ctx-size", true),
-    ("-t", true),
-    ("--threads", true),
-    ("-tb", true),
-    ("--threads-batch", true),
-    ("-b", true),
-    ("--batch-size", true),
-    ("-ub", true),
-    ("--ubatch-size", true),
-    ("-np", true),
-    ("--parallel", true),
-    ("-fa", true),
-    ("--flash-attn", true),
-    ("-ctk", true),
-    ("--cache-type-k", true),
-    ("-ctv", true),
-    ("--cache-type-v", true),
-    ("-sm", true),
-    ("--split-mode", true),
-    ("-ts", true),
-    ("--tensor-split", true),
-    ("-mg", true),
-    ("--main-gpu", true),
-    ("-dev", true),
-    ("--device", true),
-    ("--mlock", false),
-    ("--no-mmap", false),
-    ("-cb", false),
-    ("--cont-batching", false),
-    ("-nocb", false),
-    ("--no-cont-batching", false),
-    ("--jinja", false),
-    ("--no-jinja", false),
-    ("--reasoning-format", true),
-    ("--reasoning-budget", true),
-    ("-n", true),
-    ("--n-predict", true),
-    ("--rope-scaling", true),
-    ("--rope-scale", true),
-    ("--rope-freq-base", true),
-    ("--rope-freq-scale", true),
-    ("--yarn-orig-ctx", true),
-    ("-ot", true),
-    ("--override-tensor", true),
-    ("--cpu-moe", false),
-    ("--n-cpu-moe", true),
-    ("--numa", true),
-    ("--prio", true),
-    ("--poll", true),
-    ("--no-warmup", false),
-    ("--cache-reuse", true),
-    ("-cram", true),
-    ("--cache-ram", true),
-    ("-ctxcp", true),
-    ("--ctx-checkpoints", true),
-    ("-kvu", false),
-    ("--kv-unified", false),
-    ("--swa-full", false),
-    ("--timeout", true),
-    ("--sleep-idle-seconds", true),
-];
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -266,20 +194,19 @@ impl Config {
     }
 }
 
-/// Validate `LLAMA_EXTRA_ARGS` against [`ALLOWED_EXTRA_FLAGS`].
+/// Flags about the router itself, which cannot differ between models.
+const ROUTER_FLAGS: &[&str] = &["--timeout"];
+
+/// Validate `LLAMA_EXTRA_ARGS` against the options a model may have.
 pub fn parse_extra_args(raw: &str) -> Result<Vec<String>> {
     let tokens: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
     let mut i = 0;
     while i < tokens.len() {
-        let token = &tokens[i];
-        let (flag, inline_value) = match token.split_once('=') {
-            Some((f, v)) if f.starts_with('-') => (f, Some(v)),
-            _ => (token.as_str(), None),
-        };
-        let Some((_, takes_value)) = ALLOWED_EXTRA_FLAGS.iter().find(|(f, _)| *f == flag) else {
+        let (flag, inline_value) = split_flag(&tokens[i]);
+        let Some(takes_value) = flag_takes_value(flag) else {
             bail!("LLAMA_EXTRA_ARGS: flag {flag} is not allowed in a sealed inference cell");
         };
-        if *takes_value && inline_value.is_none() {
+        if takes_value && inline_value.is_none() {
             let Some(value) = tokens.get(i + 1) else {
                 bail!("LLAMA_EXTRA_ARGS: flag {flag} needs a value");
             };
@@ -287,12 +214,59 @@ pub fn parse_extra_args(raw: &str) -> Result<Vec<String>> {
                 bail!("LLAMA_EXTRA_ARGS: flag {flag} needs a value");
             }
             i += 1;
-        } else if !*takes_value && inline_value.is_some() {
+        } else if !takes_value && inline_value.is_some() {
             bail!("LLAMA_EXTRA_ARGS: flag {flag} takes no value");
         }
         i += 1;
     }
     Ok(tokens)
+}
+
+fn split_flag(token: &str) -> (&str, Option<&str>) {
+    match token.split_once('=') {
+        Some((f, v)) if f.starts_with('-') => (f, Some(v)),
+        _ => (token, None),
+    }
+}
+
+/// `None` when the flag is not allowed.
+fn flag_takes_value(flag: &str) -> Option<bool> {
+    if ROUTER_FLAGS.contains(&flag) {
+        return Some(true);
+    }
+    let name = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-'))?;
+    let (option, _) = find_option(name)?;
+    Some(!matches!(option.kind, Kind::Bool | Kind::Flag))
+}
+
+/// Split validated `LLAMA_EXTRA_ARGS` into settings for every model, which each model can
+/// override, and arguments that only the command line can hold. llama-server lets its command
+/// line win over the preset file, so nothing that a model may change can stay there.
+pub fn split_extra_args(tokens: &[String]) -> (Settings, Vec<String>) {
+    let (mut settings, mut rest) = (Settings::new(), Vec::new());
+    let mut i = 0;
+    while i < tokens.len() {
+        let start = i;
+        let (flag, inline) = split_flag(&tokens[i]);
+        let takes_value = flag_takes_value(flag).unwrap_or(false);
+        let value = match inline {
+            Some(v) => v,
+            None if takes_value => {
+                i += 1;
+                tokens.get(i).map(String::as_str).unwrap_or("")
+            }
+            None => "true",
+        };
+        i += 1;
+        match find_option(flag.trim_start_matches('-')) {
+            Some((option, off)) if fits_in_file(value) => {
+                let value = if off { "false" } else { value };
+                add(&mut settings, option.key.to_string(), value.to_string());
+            }
+            _ => rest.extend_from_slice(&tokens[start..i.min(tokens.len())]),
+        }
+    }
+    (settings, rest)
 }
 
 pub fn env_truthy(name: &str) -> bool {
@@ -423,6 +397,25 @@ mod tests {
         assert!(parse_extra_args("-c -v").is_err());
         assert!(parse_extra_args("-ngl -1").is_ok());
         assert!(parse_extra_args("--mlock=1").is_err());
+    }
+
+    #[test]
+    fn extra_args_become_defaults_that_a_model_can_override() {
+        let tokens =
+            parse_extra_args("-ngl 99 --no-jinja --timeout 900 -fa=on --device a#b --mlock")
+                .unwrap();
+        let (settings, rest) = split_extra_args(&tokens);
+        let settings: Vec<_> = settings.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(
+            settings,
+            [
+                "flash-attn=on",
+                "jinja=false",
+                "mlock=true",
+                "n-gpu-layers=99"
+            ]
+        );
+        assert_eq!(rest, ["--timeout", "900", "--device", "a#b"]);
     }
 
     #[test]

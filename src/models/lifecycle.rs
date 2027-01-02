@@ -22,6 +22,19 @@ pub async fn unload_model(engine: &mut EngineHandle) -> Result<()> {
     engine.restart().await.context("restart llama-server")
 }
 
+/// Make the engine use the settings file as it is now. The router unloads a running model whose
+/// settings changed; its next request loads it again. Only the number of models needs a restart.
+pub async fn apply_settings(
+    config: &Config,
+    engine: &mut EngineHandle,
+    restart: bool,
+) -> Result<()> {
+    if restart {
+        return engine.restart().await.context("restart llama-server");
+    }
+    reload_router(config).await.map(|_| ())
+}
+
 pub fn register_after_pull(config: &Config, gguf_path: &Path) -> String {
     super::model_id_from_path(gguf_path, &config.models_dir)
 }
