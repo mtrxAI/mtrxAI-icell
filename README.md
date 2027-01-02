@@ -25,6 +25,7 @@ Since 0.5.0 there is one image, `mtrxai/mtrx-icell`, with llama.cpp as the only 
 | `POST /mtrxai/v1/tpm/identity`, `/mtrxai/v1/tpm/activate` | `CELL_INFERENCE_TOKEN` if set | with `CELL_ATTESTATION=tpm`: the TPM's certificate, and the answer to a challenge only that TPM can decrypt. The peer uses them to register the TPM as genuine at the lobby |
 | `GET /mtrxai/v1/sealed/usage/{id}` | `CELL_INFERENCE_TOKEN` if set | token counts of a sealed request (read once), for the peer's accounting |
 | `/mtrxai/v1/models/{pull,load,unload,delete}` | `CELL_ADMIN_TOKEN` (required) | model management |
+| `GET`, `PUT /mtrxai/v1/models/config` | `CELL_ADMIN_TOKEN` (required) | settings of each model, see [Settings for each model](#settings-for-each-model) |
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/messages`, `/v1/responses`, `/v1/audio/transcriptions`, `/tokenize`, … | `CELL_INFERENCE_TOKEN` if set | plaintext OpenAI-compatible routes; disable with `ALLOW_PLAINTEXT_INFERENCE=false` |
 | `GET /health`, `/v1/models`, `/models`, `/props` | `/health` none, others as above | read-only |
 
@@ -42,13 +43,43 @@ Everything else on llama-server (`/slots`, `POST /props`, `/metrics`, `/lora-ada
 | `CELL_TPM_DEVICE` / `CELL_TPM_PCRS` | `/dev/tpmrm0` / `0-7` | TPM device and SHA-256 PCRs for `CELL_ATTESTATION=tpm` |
 | `CELL_IMA_LOG` | `/sys/kernel/security/ima/binary_runtime_measurements_sha256` | IMA log sent with `POST /mtrxai/v1/attest` challenges (`off` disables; set explicitly to fail when it is missing) |
 | `CELL_GUARD` | `enforce` | intrusion guard: `enforce` wipes the key and stops on a debugger, `docker exec`/`nsenter` or `LD_PRELOAD`; `log`; `off` |
-| `LLAMA_EXTRA_ARGS` | empty | **performance flags only** (GPU layers, ctx, threads, batch, flash-attn, KV types, `--cache-ram`, …). llama.cpp's prompt cache is limited to a quarter of the container's memory (8 GiB at most) unless `--cache-ram` is set here |
-| `MODELS_MAX` | `4` | models loaded at the same time, vision models included; the one unused for longest makes room. Each request is answered by the model it names, which is loaded when needed. Use `1` when two models do not fit in memory together |
+| `LLAMA_EXTRA_ARGS` | empty | defaults for every model, which each model can override. **Performance and sampling flags only** (GPU layers, ctx, threads, batch, flash-attn, KV types, `--cache-ram`, …). llama.cpp's prompt cache is limited to a quarter of the container's memory (8 GiB at most) unless `--cache-ram` is set here |
+| `MODELS_MAX` | `4` | models loaded at the same time, vision models included; the one unused for longest makes room. Each request is answered by the model it names, which is loaded when needed. Use `1` when two models do not fit in memory together. `models-max` in the settings file wins over it |
 | `MAX_BODY_BYTES` | 32 MiB | request body cap |
 | `MAX_CONNECTIONS` | 256 | concurrent TLS connections |
 | `MODEL_MAX_BYTES` | 80 GiB | HF pull size cap (checked before download) |
 | `HF_TOKEN` / `HF_TOKEN_FILE` | empty | gated Hugging Face models |
 | `INFERENCE_DEV` | off | development only: allows a missing admin token and a non-loopback engine |
+
+## Settings for each model
+
+`models.ini` in the models folder has the settings of each model, in the format of llama-server's `--models-preset`. The cell passes them to llama-server's router, which loads the model a request names with its own settings.
+
+```ini
+[*]
+; for every model
+models-max = 1
+
+[Qwen4-35B-A3B-Q4_K_M]
+c = 32768
+ncmoe = 20
+moe-cache-mib = 4096
+
+[gemma-4-12b-it-Q4_K_M]
+c = 16384
+```
+
+A section is named as the model's file, with or without `.gguf`. Order of precedence: the model's section, `[*]`, `LLAMA_EXTRA_ARGS`, llama.cpp's own default.
+
+The file is never given to the engine as it is. The cell reads it, keeps the options about speed, memory and sampling that this llama.cpp version has, and writes the engine's preset file from them. Lines it leaves out are reported in the log and by the API.
+
+`GET /mtrxai/v1/models/config` returns the settings, the state of each model, the options available and the problems found in the file. `PUT` takes one of:
+
+- `{"model": "x.gguf", "flags": "-c 32768 -ncmoe 20"}` or `{"model": "x.gguf", "settings": {"ctx-size": "32768"}}`: replaces the settings of one model; `"model": "*"` is for all of them;
+- `{"models_max": 1}`: restarts the engine;
+- `{"file": "..."}`: replaces the whole file.
+
+A change that is not valid, or that the engine refuses, is not kept. A loaded model whose settings changed is unloaded, and its next request loads it again. `POST /mtrxai/v1/models/pull` also takes `flags`, saved before the first load.
 
 ## Build
 

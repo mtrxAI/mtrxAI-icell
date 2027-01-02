@@ -1,5 +1,7 @@
 mod lifecycle;
 pub(crate) mod mmproj;
+pub(crate) mod settings;
+mod settings_api;
 
 #[cfg(test)]
 mod tests;
@@ -28,8 +30,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const HF_USER_AGENT: &str = "huggingface_hub/0.26.0; rust-reqwest; mtrxai-icell";
-/// Admin JSON bodies are tiny; refuse anything larger.
-const ADMIN_BODY_LIMIT: usize = 16 * 1024;
+/// Admin JSON bodies are small (the largest holds a settings file); refuse anything larger.
+const ADMIN_BODY_LIMIT: usize = 64 * 1024;
 /// Pull jobs kept in memory (oldest finished jobs are evicted first).
 const MAX_JOB_RECORDS: usize = 256;
 /// Concurrent Hugging Face downloads.
@@ -99,6 +101,14 @@ impl ModelsService {
             return self.post_delete(req).await;
         }
 
+        if path == settings_api::PATH && *method == Method::GET {
+            return self.get_settings(req).await;
+        }
+
+        if path == settings_api::PATH && *method == Method::PUT {
+            return self.put_settings(req).await;
+        }
+
         json_response(
             StatusCode::NOT_FOUND,
             serde_json::json!({ "error": "not found" }),
@@ -119,8 +129,20 @@ impl ModelsService {
                 serde_json::json!({ "error": "request body too large" }),
             );
         };
-        let Ok(pull) = serde_json::from_slice::<PullRequest>(&body) else {
+        #[derive(Deserialize)]
+        struct PullBody {
+            #[serde(flatten)]
+            pull: PullRequest,
+            /// Settings for the model, as llama-server flags.
+            #[serde(default)]
+            flags: String,
+        }
+        let Ok(PullBody { pull, flags }) = serde_json::from_slice(&body) else {
             return bad_request("invalid pull request json");
+        };
+        let settings = match settings::parse_flags(&flags) {
+            Ok(settings) => settings,
+            Err(problem) => return bad_request(&problem),
         };
         if validate_repo(&pull.repo).is_err() {
             return bad_request("invalid hugging face repo");
@@ -159,7 +181,7 @@ impl ModelsService {
 
         let service = self.clone();
         tokio::spawn(async move {
-            service.run_pull_job(job_id, pull).await;
+            service.run_pull_job(job_id, pull, settings).await;
         });
 
         json_response(
@@ -271,7 +293,7 @@ impl ModelsService {
         json_response(StatusCode::OK, serde_json::json!({ "status": "ok" }))
     }
 
-    async fn run_pull_job(&self, job_id: String, pull: PullRequest) {
+    async fn run_pull_job(&self, job_id: String, pull: PullRequest, settings: settings::Settings) {
         let Ok(_permit) = self.pulls.clone().acquire_owned().await else {
             return;
         };
@@ -282,6 +304,14 @@ impl ModelsService {
         match self.execute_pull(&job_id, &pull).await {
             Ok((path, model_id)) => {
                 info!(job_id = %job_id, path = %path.display(), model_id = %model_id, "model pull completed");
+                if !settings.is_empty() {
+                    // Before loading, so that the first load already has them.
+                    let text =
+                        settings::with_section(&settings::read(&self.config), &model_id, &settings);
+                    if let Err(err) = settings::write(&self.config, &text) {
+                        warn!(error = %err, model_id = %model_id, "could not save the model settings");
+                    }
+                }
 
                 if self.config.auto_load_after_pull {
                     let _engine = self.engine.lock().await;
